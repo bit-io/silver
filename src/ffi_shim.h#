@@ -1,4 +1,11 @@
 extern static [c, "silvershim"] is
+    ;; 0.5.2: areny pamięci relayoutu (patrz native/silver_shim.c)
+    fn silver_arena_begin(cap: int) -> int
+    fn silver_arena_end()
+    fn silver_arena_release(h: int) -> int
+    fn silver_clip_base_set(h: int, x: int, y: int, w: int, hh: int) -> bool
+    fn silver_clip_base_clear(h: int) -> bool
+    fn silver_clip_intersect(h: int, x: int, y: int, w: int, hh: int) -> bool
     ;; okno
     fn silver_window_create(title: string, w: int, h: int) -> int
     fn silver_window_close(h: int) -> bool
@@ -111,6 +118,7 @@ extern static [c, "silvershim"] is
     fn silver_present(h: int) -> bool
     fn silver_delay(ms: int) -> bool
     fn silver_ticks() -> int
+    fn silver_rss_mb() -> int
 
     ;; 0.5: backend wideo (wayland domyślnie, x11 opcjonalnie), app_id, okna bez ramki, pojedyncza instancja
     fn silver_set_backend(name: string) -> int
