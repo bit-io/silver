@@ -91,28 +91,41 @@ pub struct InteractionState is
     pub cq_vars:     [string]  ;; 0.5: zmienne CSS ("\u0002--nazwa\u0001wartość…") wg id węzła — dla zapytań @container style(--x: v)
     pub excl:        [int]     ;; wykluczenia wrap-flow: grupy [x, y, w, h, tryb, id węzła]
     pub tcur:        int       ;; :target-current — id węzła aktualnego odnośnika grupy scroll-target-group (-1 = brak)
+    pub ridx:        RuleIndex ;; indeks reguł wg prawego złożonego selektora (tag/id/klasa) — matching_decls_ctx nie skanuje wszystkich reguł
+    pub selc:        SelCache  ;; pamięć podręczna skompilowanych list selektorów z :not()/:is()/:where()/:has() (współdzielona przez wskaźnik)
+end
+
+;; Skompilowane listy selektorów wg tekstu listy. Dawniej list_matches kompilował selektor (tokenizacja + parse) przy
+;; KAŻDYM dopasowaniu węzła, a H# nie zwalnia pamięci — to były setki MB garbage na relayout.
+pub struct SelCache is
+    pub keys:  [string]
+    pub lists: [[CssRule]]
+end
+
+pub fn new_selcache() -> SelCache is
+    return SelCache { keys: [], lists: [] }
 end
 
 pub fn copy_interaction(i: InteractionState) -> InteractionState is
     return InteractionState { hovered_id: i.hovered_id, focused_id: i.focused_id, active_id: i.active_id, focused_node: i.focused_node,
                               viewport_w: i.viewport_w, viewport_h: i.viewport_h, dark: i.dark, forced: i.forced, print: i.print, print_bg: i.print_bg,
-                              cq_w: i.cq_w, cq_h: i.cq_h, cq_names: i.cq_names, cq_vars: i.cq_vars, excl: i.excl, tcur: i.tcur }
+                              cq_w: i.cq_w, cq_h: i.cq_h, cq_names: i.cq_names, cq_vars: i.cq_vars, excl: i.excl, tcur: i.tcur, selc: i.selc, ridx: i.ridx }
 end
 
 pub fn no_interaction() -> InteractionState is
     return InteractionState { hovered_id: -1, focused_id: "", active_id: -1, focused_node: -1,
-                              viewport_w: 800, viewport_h: 600, dark: false, forced: false, print: false, print_bg: false, cq_w: [], cq_h: [], cq_names: [], cq_vars: [], excl: [], tcur: -1 }
+                              viewport_w: 800, viewport_h: 600, dark: false, forced: false, print: false, print_bg: false, cq_w: [], cq_h: [], cq_names: [], cq_vars: [], excl: [], tcur: -1, selc: new_selcache(), ridx: new_ruleidx() }
 end
 
 pub fn interaction(hovered: int, focused_node: int, active: int) -> InteractionState is
     return InteractionState { hovered_id: hovered, focused_id: "", active_id: active,
-                              focused_node: focused_node, viewport_w: 800, viewport_h: 600, dark: false, forced: false, print: false, print_bg: false, cq_w: [], cq_h: [], cq_names: [], cq_vars: [], excl: [], tcur: -1 }
+                              focused_node: focused_node, viewport_w: 800, viewport_h: 600, dark: false, forced: false, print: false, print_bg: false, cq_w: [], cq_h: [], cq_names: [], cq_vars: [], excl: [], tcur: -1, selc: new_selcache(), ridx: new_ruleidx() }
 end
 
 ;; Zgodność z 0.1: fokus po attr_id zamiast id węzła.
 pub fn ix_legacy(hovered: int, focused_id: string, active: int) -> InteractionState is
     return InteractionState { hovered_id: hovered, focused_id: focused_id, active_id: active, focused_node: -1,
-                              viewport_w: 800, viewport_h: 600, dark: false, forced: false, print: false, print_bg: false, cq_w: [], cq_h: [], cq_names: [], cq_vars: [], excl: [], tcur: -1 }
+                              viewport_w: 800, viewport_h: 600, dark: false, forced: false, print: false, print_bg: false, cq_w: [], cq_h: [], cq_names: [], cq_vars: [], excl: [], tcur: -1, selc: new_selcache(), ridx: new_ruleidx() }
 end
 
 pub fn empty_sheet() -> Stylesheet is
@@ -1759,15 +1772,35 @@ fn compile_rule_nospec(selector: string) -> CssRule is
     return CssRule { selector: selector, decls: [], media: "", order: 0, spec: 0, comps: comps, combs: path.combs, pelem: "", layer: 0, cq: "" }
 end
 
-fn list_matches(d: dom::Dom, node_id: int, list: string, ix: InteractionState) -> bool is
+fn compiled_list(ix: InteractionState, list: string) -> [CssRule] is
+    let c: SelCache = ix.selc
+    let mut k: int = 0
+    while k < array_len(c.keys) is
+        if c.keys[k] == list is return c.lists[k] end
+        k += 1
+    end
     let items: [string] = cssval::split_commas(list)
+    let mut out: [CssRule] = []
     let mut i: int = 0
     while i < array_len(items) is
         let sel: string = string_trim(items[i])
         i += 1
         if sel == "" is continue end
         let rule: CssRule = compile_rule_nospec(sel)
-        if array_len(rule.comps) > 0 && path_matches_from(d, node_id, rule.comps, rule.combs, array_len(rule.comps) - 1, ix) is
+        if array_len(rule.comps) > 0 is out = array_push(out, rule) end
+    end
+    c.keys = array_push(c.keys, list)
+    c.lists = array_push(c.lists, out)
+    return out
+end
+
+fn list_matches(d: dom::Dom, node_id: int, list: string, ix: InteractionState) -> bool is
+    let rules: [CssRule] = compiled_list(ix, list)
+    let mut i: int = 0
+    while i < array_len(rules) is
+        let rule: CssRule = rules[i]
+        i += 1
+        if path_matches_from(d, node_id, rule.comps, rule.combs, array_len(rule.comps) - 1, ix) is
             return true
         end
     end
@@ -2173,6 +2206,151 @@ pub fn sheet_has_cq(sheet: Stylesheet) -> bool is
     return false
 end
 
+
+;; ── Indeks reguł ───────────────────────────────────────────────────────
+;; matching_decls_ctx skanował WSZYSTKIE reguły arkusza dla KAŻDEGO węzła (~1500 reguł × ~850 węzłów × 2–3 przebiegi na relayout,
+;; a relayout następuje przy każdej zmianie elementu pod kursorem). Reguła może pasować do węzła tylko jeśli węzeł ma id / klasę /
+;; tag z jej PRAWEGO złożonego selektora, więc grupujemy reguły w kubełkach tablicy haszującej wg jednego z tych kluczy
+;; (id > pierwsza klasa > tag; reszta = „uniwersalne”). Dla węzła bierzemy kubełki jego tagu, id i klas + uniwersalne, a każdego
+;; kandydata weryfikujemy jak dotąd (rule_matches). Kolizje hasha dają tylko dodatkowych kandydatów — wynik się nie zmienia,
+;; a kolejność kaskady zachowana, bo reguły i tak przechodzimy rosnąco po indeksie.
+pub struct RuleIndex is
+    pub built:   bool
+    pub nrules:  int
+    pub bstart:  [int]       ;; 4097 wpisów: reguły kubełka h to bitems[bstart[h] .. bstart[h+1])
+    pub bitems:  [int]
+    pub univ:    [int]
+    pub mark:    [int]       ;; mark[i] == stamp → reguła i jest kandydatem dla bieżącego węzła
+    pub stamp:   int
+end
+
+pub fn new_ruleidx() -> RuleIndex is
+    return RuleIndex { built: false, nrules: 0, bstart: [], bitems: [], univ: [], mark: [], stamp: 0 }
+end
+
+fn ridx_hash(kind: int, s: string, from: int, to: int) -> int is
+    let mut h: int = 7 + kind * 131
+    let mut i: int = from
+    while i < to is
+        let mut bb: int = byte_at(s, i)
+        if bb < 0 is bb += 256 end          ;; bajty >= 128 (UTF-8) mogą wracać ze znakiem
+        h = (h * 31 + bb) % 1000003
+        i += 1
+    end
+    let r: int = h % 4096
+    if r < 0 is return r + 4096 end
+    return r
+end
+
+;; Płaska tablica haszująca (sortowanie przez zliczanie) — zagnieżdżone tablice [[int]] z pustymi literałami [] się tu nie nadają.
+fn ridx_build(sheet: Stylesheet, ix: InteractionState) is
+    let idx: RuleIndex = ix.ridx
+    let count: int = array_len(sheet.rules)
+    let mut keys: [int] = []
+    let mut univ: [int] = []
+    let mut mark: [int] = []
+    let mut start: [int] = []
+    let mut b: int = 0
+    while b < 4097 is
+        start = array_push(start, 0)
+        b += 1
+    end
+    let mut i: int = 0
+    while i < count is
+        mark = array_push(mark, 0)
+        let nc: int = array_len(sheet.rules[i].comps)
+        let mut h: int = -1
+        if nc > 0 is
+            let c: Compound = sheet.rules[i].comps[nc - 1]
+            if c.id != "" is
+                h = ridx_hash(2, c.id, 0, string_len(c.id))
+            elsif array_len(c.classes) > 0 is
+                h = ridx_hash(3, c.classes[0], 0, string_len(c.classes[0]))
+            elsif c.tag != "" is
+                h = ridx_hash(1, c.tag, 0, string_len(c.tag))
+            end
+        end
+        keys = array_push(keys, h)
+        if h < 0 is
+            univ = array_push(univ, i)
+        else is
+            start[h + 1] = start[h + 1] + 1
+        end
+        i += 1
+    end
+    b = 0
+    while b < 4096 is
+        start[b + 1] = start[b + 1] + start[b]
+        b += 1
+    end
+    let mut pos: [int] = []
+    let mut items: [int] = []
+    b = 0
+    while b < 4096 is
+        pos = array_push(pos, start[b])
+        b += 1
+    end
+    i = 0
+    while i < start[4096] is
+        items = array_push(items, 0)
+        i += 1
+    end
+    i = 0
+    while i < count is
+        let h: int = keys[i]
+        if h >= 0 is
+            items[pos[h]] = i
+            pos[h] = pos[h] + 1
+        end
+        i += 1
+    end
+    idx.bstart = start
+    idx.bitems = items
+    idx.univ = univ
+    idx.mark = mark
+    idx.nrules = count
+    idx.stamp = 0
+    idx.built = true
+end
+
+fn ridx_mark_bucket(idx: RuleIndex, h: int, st: int) is
+    let items: [int] = idx.bitems
+    let mut k: int = idx.bstart[h]
+    let e: int = idx.bstart[h + 1]
+    while k < e is
+        idx.mark[items[k]] = st
+        k += 1
+    end
+end
+
+;; Oznacza kandydatów dla węzła `n`; zwraca znacznik (stamp) do porównania z mark[i].
+fn ridx_mark(ix: InteractionState, n: dom::DomNode) -> int is
+    let idx: RuleIndex = ix.ridx
+    idx.stamp += 1
+    let st: int = idx.stamp
+    let mut k: int = 0
+    while k < array_len(idx.univ) is
+        idx.mark[idx.univ[k]] = st
+        k += 1
+    end
+    if n.tag != "" is ridx_mark_bucket(idx, ridx_hash(1, n.tag, 0, string_len(n.tag)), st) end
+    if n.attr_id != "" is ridx_mark_bucket(idx, ridx_hash(2, n.attr_id, 0, string_len(n.attr_id)), st) end
+    let c: string = n.attr_class
+    let cn: int = string_len(c)
+    let mut i: int = 0
+    while i < cn is
+        while i < cn && class_sep(byte_at(c, i)) is i += 1 end
+        let start: int = i
+        while i < cn && !class_sep(byte_at(c, i)) is i += 1 end
+        if i > start is ridx_mark_bucket(idx, ridx_hash(3, c, start, i), st) end
+    end
+    return st
+end
+
+fn class_sep(b: int) -> bool is
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+end
+
 pub fn matching_decls_ctx(sheet: Stylesheet, d: dom::Dom, node_id: int, ix: InteractionState) -> [CssDecl] is
     ;; Przepisane bez insert_sorted/insert_key i bez `break` w pętli: w programie skompilowanym
     ;; poprzednia wersja zwracała tylko deklaracje PIERWSZEJ pasującej reguły (reszta ginęła przy
@@ -2193,11 +2371,20 @@ pub fn matching_decls_ctx(sheet: Stylesheet, d: dom::Dom, node_id: int, ix: Inte
     let big: int = 10000000000000
     let mut last_media: string = "\u0001"
     let mut last_media_ok: bool = true
+    let use_idx: bool = count >= 64
+    let mut stamp: int = 0
+    let mut marks: [int] = []
+    if use_idx is
+        if !(ix.ridx.built && ix.ridx.nrules == count) is ridx_build(sheet, ix) end
+        stamp = ridx_mark(ix, d.nodes[target])
+        marks = ix.ridx.mark
+    end
     let mut i: int = 0
     while i < count is
-        let rule: CssRule = sheet.rules[i]
         let this_i: int = i
         i += 1
+        if use_idx && marks[this_i] != stamp is continue end
+        let rule: CssRule = sheet.rules[this_i]
         let mut ok: bool = rule.pelem == want_pelem
         if ok && rule.media != "" is
             ;; reguły z jednego bloku @media sąsiadują ze sobą i mają ten sam napis → oceniamy zapytanie raz na blok
