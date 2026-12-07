@@ -122,6 +122,9 @@ pub struct App is
     pub anim_wait_ms: int     ;; odstęp między klatkami animacji (ms); domyślnie 16 ≈ 60 fps, patrz set_animation_fps
     pub scroll_goal: int      ;; 0.3: cel płynnego przewijania (scroll-behavior: smooth); -1 = brak
     pub has_motion: bool
+    pub ar_live:    [int]         ;; 0.5.2: żywe areny pamięci relayoutu (zwalniane w arena_collect)
+    pub fast_pending: bool        ;; 0.5.2: pudełka przesunięto szybką ścieżką — pełny relayout dogoni po chwili ciszy
+    pub fast_t:     int           ;; moment ostatniego szybkiego przesunięcia (ms)
 
     ;; 0.3: most JS — układ dla getBoundingClientRect/obserwatorów i trwały localStorage
     pub js_layout_watch: bool
@@ -146,6 +149,7 @@ pub struct App is
     pub js_ready:     bool         ;; DOMContentLoaded/load już wysłane do JS (raz na kontekst)
     pub js_pending:   int          ;; liczba niedokończonych operacji DOM z JS
     pub tasks:        [Task]
+    pub deferred:     [Task]    ;; komendy odroczone (patrz defer()): id = call_id obietnicy JS, handle = plik wyniku
 
     pub on_tick:  fn(App) -> App
     pub on_event: fn(App, string, string) -> App
@@ -180,10 +184,10 @@ pub fn new(title: string, width: int, height: int) -> App is
         cur_cursor: "default", has_focus: true, text_input_on: false,
         prev_bg: [], prev_fg: [], prev_op: [], anims: [],
         kf_nodes: [], kf_start: [], kf_pause: [], trg: [], kf_name: [], prev_st: [], has_tl: false, tr_ids: [], tr_from: [], tr_start: [], tr_dur: [], tr_delay: [], tr_ease: [],
-        anim_busy: false, anim_wait_ms: 16, scroll_goal: -1, has_motion: false,
+        anim_busy: false, anim_wait_ms: 16, scroll_goal: -1, has_motion: false, ar_live: [], fast_pending: false, fast_t: 0,
         js_layout_watch: false, js_watch_ids: [], js_last_layout: "", storage_path: "", storage_data: "{{}}", storage_dirty: false, storage_last: 0,
         dev_mode: false, mtimes: [], last_dev: 0, tick_ms: 100, last_tick: 0, last_theme: 0,
-        running: false, title_set: false, js_map: [], js_loaded: 0, js_inline_done: false, js_ready: false, js_pending: 0, tasks: [],
+        running: false, title_set: false, js_map: [], js_loaded: 0, js_inline_done: false, js_ready: false, js_pending: 0, tasks: [], deferred: [],
         on_tick: identity_tick, on_event: identity_event
     }
 end
@@ -496,6 +500,11 @@ end
 ;; Diagnostyka: SILVER_DEBUG=<cokolwiek> → app::load_html / relayout wypisują liczniki (stdout).
 fn debug_on() -> bool is
     return env::get("SILVER_DEBUG") != ""
+end
+
+;; SILVER_TIME=1 → na stderr/stdout trafiają czasy: wolne wywołania backendu (>=15 ms), wolne relayouty i wolne ticki.
+fn time_on() -> bool is
+    return env::get("SILVER_TIME") != ""
 end
 
 ;; SILVER_DEBUG=3 → dodatkowo zrzut pierwszych pudełek layoutu i węzłów DOM (stderr, przez js_debug).
@@ -1663,9 +1672,236 @@ struct DomOpsRes is
     pub subtrees: [int]      ;; węzły z nowym innerHTML
 end
 
+pub struct FastRes is
+    pub app:  App
+    pub done: bool
+end
+
+;; ---- 0.5.2: szybka ścieżka przesuwania okien --------------------------------------------------------------------------------------------
+;; Przeciąganie okna zmienia tylko `left`/`top` jego korzenia (Svelte zapisuje cały atrybut style). Pełny relayout kosztuje 80–500 ms (przy kilku
+;; tysiącach węzłów), więc okno szło za myszą z opóźnieniem. Gdy zmieniają się wyłącznie left/top (w px) elementu spoza przepływu, przesuwamy
+;; gotowe pudełka jego poddrzewa o różnicę — wynik jest identyczny jak po relayoucie. Pełny relayout dogania po ~160 ms ciszy (fast_pending).
+fn digit_val(c: string) -> int is
+    if c == "" is return -1 end
+    return string_find("0123456789", c)
+end
+
+;; "123px" / "-5.5px" → liczba całkowita (zaokrąglona); -2147483648, gdy to nie wartość w px
+fn px_of(v0: string) -> int is
+    let none: int = 0 - 2147483648
+    let v: string = string_trim(v0)
+    if !string_ends_with(v, "px") is return none end
+    let body: string = string_slice(v, 0, string_len(v) - 2)
+    let n: int = string_len(body)
+    if n == 0 is return none end
+    let mut i: int = 0
+    let mut neg: bool = false
+    if string_slice(body, 0, 1) == "-" is
+        neg = true
+        i = 1
+    end
+    let mut ip: int = 0
+    let mut seen: bool = false
+    while i < n is
+        let c: string = string_slice(body, i, i + 1)
+        if c == "." is break end
+        let d: int = digit_val(c)
+        if d < 0 is return none end
+        ip = ip * 10 + d
+        seen = true
+        i += 1
+    end
+    if !seen is return none end
+    let mut up: int = 0
+    if i < n && string_slice(body, i, i + 1) == "." && i + 1 < n is
+        if digit_val(string_slice(body, i + 1, i + 2)) >= 5 is up = 1 end
+    end
+    let r: int = ip + up
+    if neg is return 0 - r end
+    return r
+end
+
+fn style_decls(s: string) -> [string] is
+    let parts: [string] = string_split(s, ";")
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(parts) is
+        let p: string = string_trim(parts[i])
+        if p != "" is out = array_push(out, p) end
+        i += 1
+    end
+    return out
+end
+
+fn decl_prop(d: string) -> string is
+    let c: int = string_find(d, ":")
+    if c < 0 is return "" end
+    return string_lower(string_trim(string_slice(d, 0, c)))
+end
+
+fn decl_val(d: string) -> string is
+    let c: int = string_find(d, ":")
+    if c < 0 is return "" end
+    return string_trim(string_slice(d, c + 1, string_len(d)))
+end
+
+fn decls_get(ds: [string], prop: string) -> string is
+    let mut v: string = ""
+    let mut i: int = 0
+    while i < array_len(ds) is
+        if decl_prop(ds[i]) == prop is v = decl_val(ds[i]) end
+        i += 1
+    end
+    return v
+end
+
+;; wszystkie deklaracje poza left/top, w stałej postaci (do porównania „czy zmieniło się coś jeszcze”)
+fn decls_rest(ds: [string]) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < array_len(ds) is
+        let p: string = decl_prop(ds[i])
+        if p != "left" && p != "top" is out = out + "|" + p + ":" + decl_val(ds[i]) end
+        i += 1
+    end
+    return out
+end
+
+fn in_subtree(d: dom::Dom, id: int, root: int) -> bool is
+    let mut cur: int = id
+    let mut g: int = 0
+    while cur >= 0 && cur < array_len(d.nodes) && g < 4096 is
+        if cur == root is return true end
+        cur = d.nodes[cur].parent
+        g += 1
+    end
+    return false
+end
+
+;; Przesuwa pudełka poddrzewa `root` o (dx, dy). done=false (App bez zmian), gdy w poddrzewie jest coś, czego położenie nie wynika z prostego
+;; przesunięcia: position:fixed / sticky / transformacje, pudełko bez węzła albo korzeń w przepływie.
+fn shift_subtree(a0: App, root: int, dx: int, dy: int) -> FastRes is
+    let mut a: App = a0
+    let nb: int = array_len(a.boxes)
+    let nn: int = array_len(a.dom.nodes)
+    let mut idx: [int] = []
+    let mut root_ok: bool = false
+    let mut i: int = 0
+    while i < nb is
+        let b: layout::LayoutBox = a.boxes[i]
+        if b.node_id == root is
+            if b.xf_id != 0 || b.m3d != "" is
+                if time_on() is println("[FAST] why: korzeń ma transformację xf=" + to_string(b.xf_id)) end
+                return FastRes { app: a0, done: false }
+            end
+            if b.kind == "box" && (b.st.position == "absolute" || b.st.position == "fixed" || b.st.position == "relative") is root_ok = true end
+            idx = array_push(idx, i)
+        elsif b.node_id >= 0 && b.node_id < nn is
+            if in_subtree(a.dom, b.node_id, root) is
+                if b.sticky || b.xf_id != 0 || b.m3d != "" is
+                    if time_on() is println("[FAST] why: potomek node=" + to_string(b.node_id) + " kind=" + b.kind + " sticky=" + to_string(b.sticky) + " xf=" + to_string(b.xf_id) + " m3d=" + b.m3d) end
+                    return FastRes { app: a0, done: false }
+                end
+                ;; position:fixed w oknie (np. niewidoczna nakładka) stoi względem okna przeglądarki — nie przesuwa się razem z rodzicem
+                if !b.fixed is idx = array_push(idx, i) end
+            end
+        else is
+            if time_on() is println("[FAST] why: pudełko bez węzła node=" + to_string(b.node_id) + " kind=" + b.kind) end
+            return FastRes { app: a0, done: false }
+        end
+        i += 1
+    end
+    if !root_ok || array_len(idx) == 0 is
+        if time_on() is println("[FAST] why: root_ok=" + to_string(root_ok) + " pudełek=" + to_string(array_len(idx)) + " root=" + to_string(root)) end
+        return FastRes { app: a0, done: false }
+    end
+    let mut k: int = 0
+    while k < array_len(idx) is
+        let j: int = idx[k]
+        a.boxes[j].x = a.boxes[j].x + dx
+        a.boxes[j].y = a.boxes[j].y + dy
+        if a.boxes[j].has_clip is
+            a.boxes[j].cx = a.boxes[j].cx + dx
+            a.boxes[j].cy = a.boxes[j].cy + dy
+        end
+        k += 1
+    end
+    return FastRes { app: a, done: true }
+end
+
+;; Cała paczka operacji to zmiana atrybutu style jednego elementu, w której różnią się tylko left/top (px)? Wtedy ustawia atrybut, przesuwa
+;; pudełka i oznacza tylko repaint. Inaczej zwraca done=false z niezmienionym App (zwykła ścieżka z pełnym relayoutem).
+fn fast_style_try(a0: App, ops: [string]) -> FastRes is
+    let fail: FastRes = FastRes { app: a0, done: false }
+    if array_len(ops) == 0 || array_len(ops) > 4 || array_len(a0.boxes) == 0 || a0.dirty_layout is
+        if time_on() && array_len(ops) > 0 && array_len(ops) <= 4 is println("[FAST] skip: dirty_layout=" + to_string(a0.dirty_layout) + " boxes=" + to_string(array_len(a0.boxes)) + " ops=" + to_string(array_len(ops))) end
+        return fail
+    end
+    let mut node: int = -1
+    let mut newv: string = ""
+    let mut i: int = 0
+    while i < array_len(ops) is
+        let op: string = ops[i]
+        if jsonlite::get_str(op, "o") != "attr" || jsonlite::get_str(op, "k") != "style" is
+            if time_on() is println("[FAST] skip: op=" + jsonlite::get_str(op, "o") + " k=" + jsonlite::get_str(op, "k")) end
+            return fail
+        end
+        let rawn: int = jsonlite::get_int(op, "n")
+        if rawn <= 0 || rawn >= 1000000 || rawn >= array_len(a0.dom.nodes) is return fail end
+        if node >= 0 && node != rawn is return fail end
+        node = rawn
+        newv = jsonlite::get_str(op, "v")
+        i += 1
+    end
+    let od: [string] = style_decls(a0.dom.nodes[node].attr_style)
+    let nd: [string] = style_decls(newv)
+    if decls_rest(od) != decls_rest(nd) is
+        if time_on() is println("[FAST] skip: inne deklaracje: " + decls_rest(od) + " => " + decls_rest(nd)) end
+        return fail
+    end
+    let none: int = 0 - 2147483648
+    let lo: int = px_of(decls_get(od, "left"))
+    let to: int = px_of(decls_get(od, "top"))
+    let ln: int = px_of(decls_get(nd, "left"))
+    let tn: int = px_of(decls_get(nd, "top"))
+    if lo == none || to == none || ln == none || tn == none is
+        if time_on() is println("[FAST] skip: left/top nie w px: " + decls_get(od, "left") + "," + decls_get(od, "top") + " => " + decls_get(nd, "left") + "," + decls_get(nd, "top")) end
+        return fail
+    end
+    let zp: int = if a0.zoom_pct < 25 then 100 else a0.zoom_pct
+    let dx: int = (ln - lo) * zp / 100
+    let dy: int = (tn - to) * zp / 100
+    let mut a: App = a0
+    if dx != 0 || dy != 0 is
+        let sr: FastRes = shift_subtree(a0, node, dx, dy)
+        if !sr.done is
+            if time_on() is println("[FAST] skip: shift_subtree odmówił (fixed/sticky/xf/pudełko bez węzła/korzeń w przepływie)") end
+            return fail
+        end
+        a = sr.app
+        a.dirty_paint = true
+        a.fast_pending = true
+        a.fast_t = ffi_shim::silver_ticks()
+    end
+    a.dom = dom::set_attr(a.dom, node, "style", newv)
+    if time_on() is println("[FAST] move node=" + to_string(node) + " dx=" + to_string(dx) + " dy=" + to_string(dy)) end
+    return FastRes { app: a, done: true }
+end
+
 fn apply_dom_ops(a0: App, ops_raw: string) -> DomOpsRes is
     let mut a: App = a0
     let ops: [string] = jsonlite::array_items(ops_raw)
+    if time_on() && array_len(ops) > 0 && array_len(ops) <= 24 is
+        let mut kinds: string = ""
+        let mut oi: int = 0
+        while oi < array_len(ops) is
+            kinds = kinds + jsonlite::get_str(ops[oi], "o") + ":" + jsonlite::get_str(ops[oi], "k") + "@" + to_string(jsonlite::get_int(ops[oi], "n")) + " "
+            oi += 1
+        end
+        println("[OPS] " + to_string(array_len(ops)) + " " + kinds)
+    end
+    let fr: FastRes = fast_style_try(a, ops)
+    if fr.done is return DomOpsRes { app: fr.app, remap: "", subtrees: [] } end
     if debug_on() is js::js_debug("apply_dom_ops: ops=" + to_string(array_len(ops)) + " raw=" + to_string(string_len(ops_raw)) + "B") end
     let mut remap: string = ""
     let mut subtrees: [int] = []
@@ -2213,6 +2449,20 @@ fn handle_js_invoke(a0: App, raw: string) -> App is
         js::js_resolve(h, call_id, r)
         return a
     end
+    if cmd == "__image_probe" is
+        ;; 0.5.2: sonda obrazu dla `new Image()` / <img onload>: wymiary albo 0×0, gdy pliku nie da się wczytać (ładuje do cache rysowania)
+        let ipath: string = jsonlite::get_str(args, "path")
+        let mut iw: int = 0
+        let mut ih: int = 0
+        if ipath != "" is
+            iw = ffi_shim::silver_image_width(a.win.handle, ipath)
+            if iw > 0 is ih = ffi_shim::silver_image_height(a.win.handle, ipath) end
+        end
+        let mut ir: string = jsonlite::set_int(jsonlite::object(), "w", iw)
+        ir = jsonlite::set_int(ir, "h", ih)
+        js::js_resolve(h, call_id, ir)
+        return a
+    end
     if cmd == "__print" is
         let pages: int = print_pdf(a, jsonlite::get_str(args, "path"), jsonlite::get_bool(args, "backgrounds"))
         js::js_resolve(h, call_id, jsonlite::set_int(jsonlite::object(), "pages", pages))
@@ -2238,6 +2488,10 @@ fn handle_js_invoke(a0: App, raw: string) -> App is
     if debug_on() is js::js_debug("exec_command start: " + cmd) end
     let res: CmdRes = exec_command(a, cmd, args, "js")
     a = res.app
+    if string_starts_with(res.result, DEFER_MARK_VALUE()) is
+        ;; Komenda odroczona: wynik przyjdzie z procesu w tle, obietnica JS czeka — pętla powłoki się nie blokuje.
+        return start_deferred(a, call_id, string_slice(res.result, string_len(DEFER_MARK_VALUE()), string_len(res.result)))
+    end
     if debug_on() is
         js::js_debug("exec_command koniec: " + cmd + " błąd=" + (if ipc::is_error(res.result) then "tak" else "nie") + " wynik=" + to_string(string_len(res.result)) + "B")
     end
@@ -2260,14 +2514,36 @@ fn pump_js(a0: App) -> App is
     let mut left: int = js::js_pending_invokes(a.js_handle)
     let mut guard: int = 0
     if debug_on() && left > 0 is js::js_debug("pump_js: start, w kolejce=" + to_string(left)) end
+    ;; Budżet czasu na tick: wywołania backendu wykonują się SYNCHRONICZNIE w pętli powłoki (część woła zewnętrzne polecenia),
+    ;; więc bez limitu seria wolnych wywołań (cykliczne odpytywania paska stanu) odsuwała obsługę myszy/klawiatury o dziesiątki
+    ;; sekund przy niemal zerowym CPU. Po przekroczeniu budżetu reszta kolejki czeka do następnego ticka — PO obsłudze zdarzeń okna.
+    let t_start: int = ffi_shim::silver_ticks()
     while left > 0 && guard < 128 is
         guard += 1
         let raw: string = js::js_poll_invoke(a.js_handle)
         if debug_on() is js::js_debug("pump_js: poll #" + to_string(guard) + " -> " + to_string(string_len(raw)) + "B") end
         if string_len(raw) == 0 is break end
+        let t_inv: int = ffi_shim::silver_ticks()
+        if env::get("SILVER_TIME") == "2" is
+            ;; SILVER_TIME=2: loguj też START wywołania — pozwala wskazać komendę, która zawisła i nie zdążyła się zakończyć
+            let cut0: int = string_find(raw, "\u0001")
+            if cut0 >= 0 is
+                let cut1: int = string_find(string_slice(raw, cut0 + 1, string_len(raw)), "\u0001")
+                println("[TIME] start " + string_slice(raw, cut0 + 1, cut0 + 1 + cut1) + " @" + to_string(t_inv))
+            end
+        end
         a = handle_js_invoke(a, raw)
+        if time_on() is
+            let dt: int = ffi_shim::silver_ticks() - t_inv
+            if dt >= 15 is
+                let cut: int = string_find(raw, "\u0001")
+                let cut2: int = if cut < 0 then 0 else string_find(string_slice(raw, cut + 1, string_len(raw)), "\u0001")
+                println("[TIME] invoke " + (if cut < 0 then "?" else string_slice(raw, cut + 1, cut + 1 + cut2)) + " " + to_string(dt) + " ms")
+            end
+        end
         js::js_tick(a.js_handle)
         left = js::js_pending_invokes(a.js_handle)
+        if ffi_shim::silver_ticks() - t_start >= 20 is break end
     end
     if debug_on() && guard > 0 is js::js_debug("pump_js: koniec, iteracji=" + to_string(guard)) end
     return a
@@ -2643,9 +2919,13 @@ fn on_mouse_down(a0: App, ev: window::InputEvent) -> App is
             a.dirty_paint = true
             return a
         end
-        a = sel_mouse_down(a, ev, hit)
     end
-    dom_event(a, "mousedown", hit, jsonlite::set_int(jsonlite::set_int(jsonlite::object(), "x", ev.x), "y", ev.y))
+    ;; 0.5.2: najpierw `mousedown` do JS, zaznaczanie tekstu tylko gdy handler nie wywołał preventDefault(). Dawniej zaznaczanie startowało zawsze
+    ;; i jako pierwsze, więc przeciąganie okna za belkę tytułową (handler robi preventDefault) kończyło się zaznaczaniem tekstu w całym oknie,
+    ;; a ruchy myszy nie dochodziły do handlera przeciągania.
+    let md_args: string = jsonlite::set_int(jsonlite::set_int(jsonlite::object(), "x", ev.x), "y", ev.y)
+    let md_prevented: bool = dom_event_prevented(a, "mousedown", hit, md_args)
+    if ev.code == 1 && !md_prevented is a = sel_mouse_down(a, ev, hit) end
     if a.state_css is a.dirty_layout = true end
     a.dirty_paint = true
     return a
@@ -2823,8 +3103,16 @@ fn on_mouse_move(a0: App, ev: window::InputEvent) -> App is
     let mut want: string = paint::cursor_at(a.boxes, ev.x, ev.y, a.scroll_y)
     if hit >= 0 && paint::find_handler_node(a.dom, hit, "input") >= 0 && is_text_field(a.dom.nodes[paint::find_handler_node(a.dom, hit, "input")]) is want = "text" end
     if want != a.cur_cursor is
-        a.cur_cursor = want
+        ;; kopia: `want` pochodzi ze stylu/pudełek (arena relayoutu), a pole App żyje dłużej niż ta generacja
+        a.cur_cursor = string_slice(want, 0, string_len(want))
         window::set_cursor(a.win, want)
+    end
+    ;; 0.5.2: `mousemove` do JS (dotąd Silver wysyłał tylko mouseenter/mouseleave, więc przeciąganie okien, zmiana rozmiaru i suwaki oparte na
+    ;; ruchu myszy nie działały). Docelowy węzeł: element pod kursorem, a poza dokumentem korzeń (document) — dla przeciągania poza okno.
+    if a.js_handle >= 0 is
+        let mut mm: string = jsonlite::set_int(jsonlite::set_int(jsonlite::object(), "x", ev.x), "y", ev.y)
+        mm = jsonlite::set_int(mm, "buttons", ev.code)
+        dom_event(a, "mousemove", if hit >= 0 then hit else 0, mm)
     end
     return a
 end
@@ -3309,18 +3597,61 @@ fn page_background(a: App) -> style::Color is
 end
 
 fn rssm(tag: string) is
+    if time_on() is println("[STAGE] " + tag + " " + to_string(ffi_shim::silver_ticks())) end
     if env::get("SILVER_RSS") == "" is return end
     let t: string = process::run("grep VmRSS /proc/$PPID/status")
     println("[RSS] " + tag + " " + string_trim(string_replace(t, "VmRSS:", "")))
 end
 
+fn arena_enabled() -> bool is return env::get("SILVER_ARENA") != "0" end
+
+;; true, gdy nic w App (stan animacji/przejść) nie może wskazywać na obiekty z poprzednich generacji relayoutu
+fn motion_state_empty(a: App) -> bool is
+    ;; kf_*/trg to liczby oraz nazwy animacji odbudowywane z BIEŻĄCYCH stylów w każdym update_motion (nie dziedziczą wskaźników po starszych
+    ;; generacjach), więc same animacje keyframes (np. spinner) nie blokują areny. Przejścia (tr_from trzyma style z poprzednich relayoutów)
+    ;; i animacje paintowe — tak.
+    return array_len(a.tr_ids) == 0 && array_len(a.anims) == 0
+end
+
+;; Po relayoucie: gdy stan ruchu jest pusty, w App żyją już tylko style i pudełka z NAJNOWSZEJ areny (albo ze zwykłego sterty), więc wszystkie
+;; starsze areny można zwolnić hurtowo. Gdy trwa animacja, areny zostają (wskaźniki w tablicach kf_*/tr_* mogą do nich prowadzić).
+fn arena_collect(a0: App, ar: int) -> App is
+    let mut a: App = a0
+    let mut live: [int] = a.ar_live
+    if ar != 0 is live = array_push(live, ar) end
+    if array_len(live) > 0 && motion_state_empty(a) is
+        let mut kept: [int] = []
+        let mut i: int = 0
+        while i < array_len(live) is
+            if ar != 0 && live[i] == ar is
+                kept = array_push(kept, live[i])
+            else
+                let freed: int = ffi_shim::silver_arena_release(live[i])
+                if freed < 0 is write("silver: arena release failed") end
+            end
+            i += 1
+        end
+        live = kept
+    end
+    a.ar_live = live
+    if time_on() is
+        println("[ARENA] begin=" + to_string(ar) + " live=" + to_string(array_len(live)) + " kf=" + to_string(array_len(a.kf_nodes)) + " tr=" + to_string(array_len(a.tr_ids)) +
+                " trg=" + to_string(array_len(a.trg)) + " anims=" + to_string(array_len(a.anims)))
+    end
+    return a
+end
+
 pub fn relayout(a0: App, now: int) -> App is
     let mut a: App = a0
+    a.fast_pending = false
     rssm("relayout-start")
     a.viewport_w = window::ffi_width(a.win)
     a.viewport_h = window::ffi_height(a.win)
     let ix_now: css::InteractionState = interaction_state(a)
     let mut act: anim::AnimCtx = anim::no_anim()
+    ;; 0.5.2: wynik relayoutu (style, pudełka) trafia do areny, jeśli w App nie ma stanu animacji, który mógłby wskazywać na starsze generacje
+    let mut ar: int = 0
+    if arena_enabled() && motion_state_empty(a) is ar = ffi_shim::silver_arena_begin(8388608) end
     if a.has_motion || dom_has_motion(a) is
         let raw: [style::ComputedStyle] = layout::compute_styles(a.dom, a.sheet, ix_now)
         rssm("compute_styles(motion)")
@@ -3351,6 +3682,7 @@ pub fn relayout(a0: App, now: int) -> App is
     let anchor_dy: int = layout::scroll_anchor_delta(a.boxes, rboxes, a.scroll_y, a.viewport_h)
     a.boxes = rboxes
     a.doc_h = res.height * zp / 100
+    if ar != 0 is ffi_shim::silver_arena_end() end
     if anchor_dy != 0 is a.scroll_y = a.scroll_y + anchor_dy end
     if debug_on() is
         log::info("silver[debug]: layout viewport=" + to_string(a.viewport_w) + "x" + to_string(a.viewport_h) + " dom=" + to_string(array_len(a.dom.nodes)) + " boxes=" + to_string(array_len(res.boxes)) + " doc_h=" + to_string(res.height) + " css_rules=" + to_string(array_len(a.sheet.rules)))
@@ -3375,7 +3707,7 @@ pub fn relayout(a0: App, now: int) -> App is
         let b: layout::LayoutBox = box_of(a, a.focused_node)
         window::set_ime_rect(a.win, b.x, b.y - a.scroll_y, b.w, b.h)
     end
-    return a
+    return arena_collect(a, ar)
 end
 
 fn render_frame(a0: App, now: int) -> App is
@@ -3451,6 +3783,65 @@ fn dev_reload(a0: App, now: int) -> App is
         end
     end
     if focus_id != "" is a = focus_node(a, dom::find_by_id(a.dom, focus_id)) end
+    return a
+end
+
+;; ── Komendy odroczone ───────────────────────────────────────────────────
+;; Handler komendy zwykle liczy wynik synchronicznie w pętli powłoki. Dla operacji trwających długo (np. oczekiwanie na
+;; drugie urządzenie, sieć) handler zwraca `defer("<polecenie powłoki>")`: Silver uruchamia polecenie w tle, a gdy
+;; się zakończy, rozwiązuje (albo odrzuca, jeśli wynik jest kopertą błędu) obietnicę JS tego wywołania. Dzięki temu
+;; Promise jest naprawdę w toku, a UI i inne komendy (np. potwierdzenie parowania) działają w międzyczasie.
+fn DEFER_MARK_VALUE() -> string is return "\u0003silver-defer\u0003" end
+
+pub fn defer(shell_command: string) -> string is
+    return "\u0003silver-defer\u0003" + shell_command
+end
+
+;; Dla trybów bez pętli powłoki (np. `--call`): zwraca polecenie, jeśli wynik jest odroczony, inaczej "".
+pub fn deferred_command(result: string) -> string is
+    let m: string = "\u0003silver-defer\u0003"
+    if !string_starts_with(result, m) is return "" end
+    return string_slice(result, string_len(m), string_len(result))
+end
+
+fn start_deferred(app: App, call_id: string, shell_command: string) -> App is
+    let mut a: App = app
+    let base: string = fs::temp_file("silver-defer-")
+    let wrapped: string = "( " + shell_command + "\n) > '" + base + ".out'; : > '" + base + ".done'"
+    let pid: int = process::spawn(wrapped)
+    if pid < 0 is
+        js::js_reject(a.js_handle, call_id, "could not start the background command")
+        fs::remove(base)
+        return a
+    end
+    a.deferred = array_push(a.deferred, Task { id: call_id, handle: base, command: "" })
+    return a
+end
+
+fn poll_deferred(a0: App) -> App is
+    let mut a: App = a0
+    if array_len(a.deferred) == 0 is return a end
+    let mut remaining: [Task] = []
+    let mut i: int = 0
+    while i < array_len(a.deferred) is
+        let t: Task = a.deferred[i]
+        i += 1
+        let r: TaskPoll = task_poll(t.handle)
+        if !r.ready is
+            remaining = array_push(remaining, t)
+            continue
+        end
+        if a.js_handle < 0 is continue end      ;; JS zrestartowany w międzyczasie — nie ma komu odpowiedzieć
+        let out: string = string_trim(r.output)
+        if out == "" is
+            js::js_reject(a.js_handle, t.id, "the background command returned nothing")
+        elsif ipc::is_error(out) is
+            js::js_reject(a.js_handle, t.id, jsonlite::get_str(out, "error"))
+        else is
+            js::js_resolve(a.js_handle, t.id, out)
+        end
+    end
+    a.deferred = remaining
     return a
 end
 
@@ -3540,7 +3931,21 @@ pub fn next_wait_ms(a: App, now: int) -> int is
         if js::js_has_jobs(a.js_handle) is wait = 1 end
     end
     if a.dirty_layout || a.dirty_paint is wait = 1 end
+    if a.fast_pending && wait > 40 is wait = 40 end
     return wait
+end
+
+
+;; Zawór bezpieczeństwa pamięci. Runtime H# nie zwalnia pamięci, a każdy relayout zostawia kilkadziesiąt MB, więc nieskończona animacja
+;; (spinner „Loading”) potrafi w kilkadziesiąt sekund zjeść kilka GB i zostać zabita przez OOM. Powyżej progu (SILVER_MEM_LIMIT_MB,
+;; domyślnie 1800 MB RSS) animacje przestają wymuszać relayout — spinner staje, ale powłoka żyje i reaguje na wejście użytkownika.
+;; RSS czytamy z /proc/self/statm co najwyżej raz na ~500 ms (wynik pamiętany w pliku-liczniku nie jest potrzebny: odczyt jest tani).
+fn mem_pressure(now: int) -> bool is
+    let rss: int = ffi_shim::silver_rss_mb()
+    if rss <= 0 is return false end
+    let lim_s: string = env::get("SILVER_MEM_LIMIT_MB")
+    let lim: int = if lim_s == "" then 1800 else str_to_int(lim_s)
+    return rss > lim
 end
 
 pub fn step(a0: App, wait_ms: int) -> App is
@@ -3549,23 +3954,43 @@ pub fn step(a0: App, wait_ms: int) -> App is
     let mut ev: window::InputEvent = window::poll(a.win)
     let mut guard: int = 0
     while ev.kind != "none" && guard < 400 is
-        a = handle_event(a, ev)
+        ;; 0.5.2: kolejka ruchów myszy zbiera się, gdy relayout trwa 100+ ms — przetwarzamy tylko ostatni z kolejnych `mouse_move`
+        ;; (każdy obsłużony osobno to kolejne wywołania JS i hit-testy w tej samej klatce)
+        let mut cur: window::InputEvent = ev
+        let mut nxt: window::InputEvent = window::poll(a.win)
+        while cur.kind == "mouse_move" && nxt.kind == "mouse_move" && guard < 400 is
+            cur = nxt
+            nxt = window::poll(a.win)
+            guard += 1
+        end
+        a = handle_event(a, cur)
         guard += 1
-        ev = window::poll(a.win)
+        ev = nxt
     end
     let now: int = ffi_shim::silver_ticks()
     a = pump_js(a)
     a = poll_tasks(a)
+    a = poll_deferred(a)
     a = poll_second_instance(a)
     a = run_tick(a, now)
     a = smooth_scroll_step(a)
     a = update_theme(a, now)
     a = dev_reload(a, now)
     a = pump_js(a)
-    if a.anim_busy is a.dirty_layout = true end
+    if a.anim_busy && !mem_pressure(now) is a.dirty_layout = true end
     a = storage_flush(a, now, false)
     a = window_state_flush(a, now, false)
-    if a.dirty_layout is a = relayout(a, now) end
+    ;; Zawór pamięci (patrz mem_pressure): powyżej progu relayout wymuszony samoczynnie — animacją CSS albo pętlą zmian DOM z JS —
+    ;; czeka na zdarzenie wejścia od użytkownika (guard > 0). Bez tego aplikacja z wiecznym spinnerem zjadała kilka GB w sekundach.
+    if a.fast_pending && !a.dirty_layout && now - a.fast_t >= 160 is a.dirty_layout = true end
+    if a.dirty_layout && (guard > 0 || !mem_pressure(now)) is
+        let t_rl: int = ffi_shim::silver_ticks()
+        a = relayout(a, now)
+        if time_on() is
+            let dt: int = ffi_shim::silver_ticks() - t_rl
+            if dt >= 30 is println("[TIME] relayout " + to_string(dt) + " ms, węzłów=" + to_string(array_len(a.dom.nodes))) end
+        end
+    end
     let blink_changed: bool = a.focused_node >= 0 && a.has_focus && (((now - a.caret_t0) / 530) % 2 == 0) != a.caret_phase
     if a.dirty_paint || array_len(a.anims) > 0 || blink_changed is
         a = render_frame(a, now)
