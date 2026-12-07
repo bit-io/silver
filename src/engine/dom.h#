@@ -227,7 +227,8 @@ pub fn deep_copy(d: Dom) -> Dom is
     let mut nodes: [DomNode] = []
     let mut i: int = 0
     while i < array_len(d.nodes) is
-        nodes = array_push(nodes, copy_node(d.nodes[i]))
+        ;; martwe (removed) węzły są tylko do odczytu i nie bywają przywracane w kopii — współdzielimy je zamiast klonować
+        if d.nodes[i].removed is nodes = array_push(nodes, d.nodes[i]) else is nodes = array_push(nodes, copy_node(d.nodes[i])) end
         i += 1
     end
     return Dom { nodes: nodes, inline_css: d.inline_css, inline_js: d.inline_js, stylesheets: d.stylesheets, scripts: d.scripts, title: d.title }
@@ -668,18 +669,29 @@ pub fn find_by_id(dom: Dom, attr_id: string) -> int is
     return -1
 end
 
+fn class_sep(b: int) -> bool is
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+end
+
 pub fn has_class(node: DomNode, cls: string) -> bool is
     let c: string = node.attr_class
     if c == "" || cls == "" is return false end
     if c == cls is return true end
-    ;; Szybka ścieżka bez alokacji: H# nie ma GC, a string_split zostawiał tablicę i kopie każdego tokenu
-    ;; (wołane dla każdego węzła × każdej reguły × każdej klatki animacji → wzrost pamięci o setki MB/s).
-    ;; Brak podciągu = na pewno brak klasy; dopiero trafienie wymaga sprawdzenia granic tokenów.
-    if string_find(c, cls) < 0 is return false end
-    let parts: [string] = string_split(c, " ")
-    let mut i: int = 0
-    while i < array_len(parts) is
-        if parts[i] == cls is return true end
+    ;; Bez alokacji: H# nie ma GC, a string_split zostawiał tablicę i kopie każdego tokenu przy KAŻDYM trafieniu
+    ;; podciągu (węzeł × reguła × klasa × przebieg stylów = setki MB na relayout). Brak podciągu = na pewno brak klasy;
+    ;; trafienie weryfikujemy na granicach tokenów przez byte_at.
+    let mut at: int = string_find(c, cls)
+    if at < 0 is return false end
+    let cn: int = string_len(c)
+    let kn: int = string_len(cls)
+    let b0: int = byte_at(cls, 0)
+    let mut i: int = at
+    while i + kn <= cn is
+        if byte_at(c, i) == b0 && (i == 0 || class_sep(byte_at(c, i - 1))) is
+            let mut j: int = 1
+            while j < kn && byte_at(c, i + j) == byte_at(cls, j) is j += 1 end
+            if j == kn && (i + kn == cn || class_sep(byte_at(c, i + kn))) is return true end
+        end
         i += 1
     end
     return false
