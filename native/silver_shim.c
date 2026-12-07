@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <string.h>
+#include <malloc.h>
 #include <math.h>
 #include <stdarg.h>
 #include <ctype.h>
@@ -51,7 +52,8 @@ typedef struct {
 typedef struct {
     char        *path;
     SDL_Texture *tex;
-    int          w, h;          /* piksele surowe (przed orientacją EXIF) */
+    int          w, h;          /* piksele surowe oryginału (przed orientacją EXIF) — wymiary dla układu */
+    int          tw, th;        /* 0.5.2: wymiary tekstury (≤ oryginału; duże obrazy są zmniejszane przy ładowaniu) */
     int          exif;          /* 0.4: orientacja EXIF 1..8 (1 = brak) */
     Uint32       used;
 } SilverImage;
@@ -192,9 +194,55 @@ static int ensure_sdl(void) {
 /* ====================================================================
  *  0.5 — wbudowane zasoby frontendu (VFS) — patrz silver_vfs.h
  * ==================================================================== */
+/* 0.5.2: adres `data:[<mime>][;base64],<dane>` (RFC 2397) → bajty. Zwraca bufor z malloc (len w *outlen) albo NULL.
+ * Obsługuje base64 oraz zapis z procentami (np. SVG wstawiany jako tekst). Dzięki temu <img src="data:…"> i url(data:…) w CSS
+ * trafiają do tego samego loadera co pliki i obrazy wbudowane. */
+static int silver_hexv(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static unsigned char *silver_data_url_decode(const char *url, size_t *outlen) {
+    if (!url || strncasecmp(url, "data:", 5) != 0) return NULL;
+    const char *comma = strchr(url + 5, ',');
+    if (!comma) return NULL;
+    int is_b64 = 0;
+    for (const char *p = url + 5; p + 7 <= comma; p++) if (strncasecmp(p, ";base64", 7) == 0) { is_b64 = 1; break; }
+    const char *body = comma + 1;
+    size_t n = strlen(body);
+    unsigned char *out = (unsigned char *)malloc(n + 4);
+    if (!out) return NULL;
+    size_t o = 0; unsigned acc = 0; int bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)body[i];
+        if (c == '%' && i + 2 < n + 0 && silver_hexv(body[i + 1]) >= 0 && silver_hexv(body[i + 2]) >= 0) {
+            c = silver_hexv(body[i + 1]) * 16 + silver_hexv(body[i + 2]); i += 2;
+            if (!is_b64) { out[o++] = (unsigned char)c; continue; }
+        } else if (!is_b64) { out[o++] = (unsigned char)c; continue; }
+        if (c == '=' || c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        int v = vfs_b64val(c);
+        if (v < 0) continue;
+        acc = (acc << 6) | (unsigned)v; bits += 6;
+        if (bits >= 8) { bits -= 8; out[o++] = (unsigned char)((acc >> bits) & 0xFF); }
+    }
+    if (o == 0) { free(out); return NULL; }
+    *outlen = o;
+    return out;
+}
+
 static SDL_Surface *silver_img_load(const char *path) {
     const SilverVfsEnt *e = vfs_get(path);
     if (e) { SDL_RWops *rw = SDL_RWFromConstMem(e->data, (int)e->len); return rw ? IMG_Load_RW(rw, 1) : NULL; }
+    if (path && (path[0] == 'd' || path[0] == 'D') && strncasecmp(path, "data:", 5) == 0) {
+        size_t n = 0;
+        unsigned char *buf = silver_data_url_decode(path, &n);
+        if (!buf) return NULL;
+        SDL_RWops *rw = SDL_RWFromConstMem(buf, (int)n);
+        SDL_Surface *s = rw ? IMG_Load_RW(rw, 1) : NULL;
+        free(buf);
+        return s;
+    }
     return IMG_Load(path);
 }
 int silver_vfs_add(const char *path, const char *b64) { return vfs_add_b64(path, b64); }
@@ -1355,6 +1403,16 @@ int silver_window_close(int h) {
 
 int silver_delay(int ms) { SDL_Delay((Uint32)(ms > 0 ? ms : 0)); return 1; }
 int silver_ticks(void)   { return (int)(SDL_GetTicks() & 0x7fffffff); }
+/* Rezydentna pamięć procesu w MB (z /proc/self/statm; fs::read na plikach /proc zwraca pusty napis, bo ich rozmiar to 0). 0 = nieznana. */
+int silver_rss_mb(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    long total = 0, res = 0;
+    if (!f) return 0;
+    if (fscanf(f, "%ld %ld", &total, &res) != 2) res = 0;
+    fclose(f);
+    long ps = sysconf(_SC_PAGESIZE);
+    return (int)((res * (ps > 0 ? ps : 4096)) / 1048576);
+}
 
 /* ====================================================================
  *  Zdarzenia: SDL → kolejki per okno
@@ -1789,6 +1847,24 @@ int silver_clip_set(int h, int x, int y, int w, int hh) {
 int silver_clip_clear(int h) {
     if (!VALID(h)) return 0;
     return SDL_RenderSetClipRect(g_windows[h].ren, NULL) == 0;
+}
+
+/* 0.5.2: „bazowy” clip pudełka. Funkcje rysujące obrazy/pola (object-fit, input, select) ustawiały clip na prostokąt własnej zawartości
+ * i tym ZASTĘPOWAŁY przycięcie przez przewijany kontener-przodka, więc obrazy miniatur wychodziły poza `max-h … overflow-y-auto`. Teraz
+ * set_box_clip zapamiętuje clip pudełka (silver_clip_base_*), a silver_clip_intersect ustawia jego część wspólną z prostokątem zawartości. */
+static SDL_Rect g_base_clip; static int g_base_has = 0;
+int silver_clip_base_set(int h, int x, int y, int w, int hh) {
+    g_base_clip.x = x; g_base_clip.y = y; g_base_clip.w = w < 0 ? 0 : w; g_base_clip.h = hh < 0 ? 0 : hh; g_base_has = 1;
+    return silver_clip_set(h, x, y, w, hh);
+}
+int silver_clip_base_clear(int h) { g_base_has = 0; return silver_clip_clear(h); }
+int silver_clip_intersect(int h, int x, int y, int w, int hh) {
+    SDL_Rect r = { x, y, w < 0 ? 0 : w, hh < 0 ? 0 : hh };
+    if (g_base_has) {
+        SDL_Rect o;
+        if (SDL_IntersectRect(&r, &g_base_clip, &o)) r = o; else { r.w = 0; r.h = 0; }
+    }
+    return silver_clip_set(h, r.x, r.y, r.w, r.h);
 }
 
 /* ---- tekst ---- */
@@ -2257,31 +2333,131 @@ static int read_exif_orientation(const char *path) {
     return res;
 }
 
-static SilverImage *find_or_load_image(int h, const char *path) {
+/* 0.5.2: zużycie pamięci przez obrazy. Dawniej każdy obraz trafiał do cache jako pełna tekstura RGBA (4K = 33 MB, 128 wpisów = kilka GB),
+ * więc lista kilkudziesięciu tapet w Ustawieniach kończyła się zabiciem procesu przez OOM. Teraz:
+ *  - tekstura ma rozdzielczość dopasowaną do rozmiaru rysowania (`want` px; 0 = tylko wymiary → mała) i rośnie dopiero, gdy ten sam obraz
+ *    jest rysowany większy (miniatura 160 px dostaje ~512 px, tapeta na cały ekran ~2,5× więcej), maks. SILVER_IMAGE_MAX_DIM (domyślnie 4096);
+ *  - zmniejszanie przy ładowaniu uśrednia bloki pikseli (dobra jakość, bez „schodków”);
+ *  - łączny budżet tekstur obrazów (SILVER_IMAGE_BUDGET_MB, domyślnie 256) z wywłaszczaniem najdawniej użytych. */
+static SDL_Surface *box_downscale(SDL_Surface *src, int f) {
+    SDL_Surface *a = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ARGB8888, 0);
+    if (!a) return NULL;
+    int nw = a->w / f, nh = a->h / f;
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+    SDL_Surface *d = SDL_CreateRGBSurfaceWithFormat(0, nw, nh, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!d) { SDL_FreeSurface(a); return NULL; }
+    SDL_LockSurface(a); SDL_LockSurface(d);
+    for (int y = 0; y < nh; y++) {
+        Uint32 *dp = (Uint32 *)((Uint8 *)d->pixels + y * d->pitch);
+        for (int x = 0; x < nw; x++) {
+            unsigned A = 0, R = 0, G = 0, B = 0, n = 0;
+            for (int j = 0; j < f; j++) {
+                int sy = y * f + j; if (sy >= a->h) break;
+                const Uint32 *sp = (const Uint32 *)((const Uint8 *)a->pixels + sy * a->pitch);
+                for (int i = 0; i < f; i++) {
+                    int sx = x * f + i; if (sx >= a->w) break;
+                    Uint32 p = sp[sx];
+                    A += p >> 24; R += (p >> 16) & 255; G += (p >> 8) & 255; B += p & 255; n++;
+                }
+            }
+            if (!n) n = 1;
+            dp[x] = ((A / n) << 24) | ((R / n) << 16) | ((G / n) << 8) | (B / n);
+        }
+    }
+    SDL_UnlockSurface(d); SDL_UnlockSurface(a);
+    SDL_FreeSurface(a);
+    return d;
+}
+static long image_bytes(const SilverWindow *w) {
+    long t = 0;
+    for (int i = 0; i < SILVER_IMAGE_CACHE; i++) if (w->images[i].path) t += (long)w->images[i].tw * w->images[i].th * 4;
+    return t;
+}
+static void image_drop(SilverImage *im) {
+    if (im->path) { SDL_DestroyTexture(im->tex); free(im->path); }
+    memset(im, 0, sizeof(*im));
+}
+
+static SilverImage *find_or_load_image_w(int h, const char *path, int want) {
     SilverWindow *w = &g_windows[h];
     static Uint32 clock_ = 0;
     clock_++;
-    int free_slot = -1, oldest = 0;
+    int free_slot = -1, oldest = -1, hit = -1;
     for (int i = 0; i < SILVER_IMAGE_CACHE; i++) {
         SilverImage *im = &w->images[i];
-        if (im->path && strcmp(im->path, path) == 0) { im->used = clock_; return im; }
+        if (im->path && strcmp(im->path, path) == 0) { hit = i; continue; }
         if (!im->path && free_slot < 0) free_slot = i;
-        if (im->path && im->used < w->images[oldest].used) oldest = i;
+    }
+    int maxdim = 4096;
+    { const char *e = getenv("SILVER_IMAGE_MAX_DIM"); if (e && atoi(e) >= 256) maxdim = atoi(e); }
+    long budget = 256L * 1024 * 1024;
+    { const char *e = getenv("SILVER_IMAGE_BUDGET_MB"); if (e && atoi(e) >= 16) budget = (long)atoi(e) * 1024 * 1024; }
+    if (hit >= 0) {
+        SilverImage *im = &w->images[hit];
+        im->used = clock_;
+        int omax = im->w > im->h ? im->w : im->h, tmax = im->tw > im->th ? im->tw : im->th;
+        int need = want > maxdim ? maxdim : want;
+        if (want <= 0 || tmax >= omax || tmax * 10 >= need * 9) return im;        /* tekstura wystarcza */
+        /* rysowane większe niż tekstura — przeładuj w wyższej rozdzielczości */
+        char *keep = strdup(path);
+        image_drop(im);
+        free_slot = hit;
+        path = keep;                                                              /* zwolnimy po załadowaniu */
+        SilverImage *r = NULL;
+        (void)r;
+        SDL_Surface *surf = silver_img_load(path);
+        if (!surf) { free((void *)path); return NULL; }
+        int ow = surf->w, oh = surf->h, om = ow > oh ? ow : oh;
+        int cap = (int)(need * 5 / 4); if (cap > maxdim) cap = maxdim; if (cap < 256) cap = 256;
+        int f = om > cap ? (om + cap - 1) / cap : 1;
+        SDL_Surface *ds = f > 1 ? box_downscale(surf, f) : NULL;
+        SDL_Surface *use = ds ? ds : surf;
+        SDL_Texture *tex = SDL_CreateTextureFromSurface(w->ren, use);
+        int tw = use->w, th = use->h;
+        if (ds) SDL_FreeSurface(ds);
+        SDL_FreeSurface(surf);
+        if (!tex) { free((void *)path); return NULL; }
+        SilverImage *nim = &w->images[free_slot];
+        nim->path = (char *)path; nim->tex = tex; nim->w = ow; nim->h = oh; nim->tw = tw; nim->th = th; nim->used = clock_;
+        nim->exif = read_exif_orientation(path);
+        return nim;
     }
     SDL_Surface *surf = silver_img_load(path);
     if (!surf) return NULL;
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(w->ren, surf);
-    int iw = surf->w, ih = surf->h;
+    int ow = surf->w, oh = surf->h, om = ow > oh ? ow : oh;
+    int cap = want > 0 ? (int)((want > maxdim ? maxdim : want) * 5 / 4) : 512;
+    if (cap > maxdim) cap = maxdim;
+    if (cap < 256) cap = 256;
+    int f = om > cap ? (om + cap - 1) / cap : 1;
+    SDL_Surface *ds = f > 1 ? box_downscale(surf, f) : NULL;
+    SDL_Surface *use = ds ? ds : surf;
+    int tw = use->w, th = use->h;
+    /* budżet: wywłaszcz najdawniej używane, aż nowa tekstura się zmieści */
+    long need_b = (long)tw * th * 4, cur = image_bytes(w);
+    while (cur + need_b > budget) {
+        int ol = -1;
+        for (int i = 0; i < SILVER_IMAGE_CACHE; i++) if (w->images[i].path && (ol < 0 || w->images[i].used < w->images[ol].used)) ol = i;
+        if (ol < 0) break;
+        cur -= (long)w->images[ol].tw * w->images[ol].th * 4;
+        image_drop(&w->images[ol]);
+        if (free_slot < 0) free_slot = ol;
+    }
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(w->ren, use);
+    if (ds) SDL_FreeSurface(ds);
     SDL_FreeSurface(surf);
     if (!tex) return NULL;
-    int slot = free_slot >= 0 ? free_slot : oldest;
-    SilverImage *im = &w->images[slot];
-    if (im->path) { SDL_DestroyTexture(im->tex); free(im->path); }
+    if (free_slot < 0) {                                  /* brak wolnego wpisu: wywłaszcz najdawniej używany */
+        for (int i = 0; i < SILVER_IMAGE_CACHE; i++) if (free_slot < 0 || w->images[i].used < w->images[free_slot].used) free_slot = i;
+        image_drop(&w->images[free_slot]);
+    }
+    SilverImage *im = &w->images[free_slot];
     im->path = strdup(path);
-    im->tex = tex; im->w = iw; im->h = ih; im->used = clock_;
+    im->tex = tex; im->w = ow; im->h = oh; im->tw = tw; im->th = th; im->used = clock_;
     im->exif = read_exif_orientation(path);
     return im;
 }
+static SilverImage *find_or_load_image(int h, const char *path) { return find_or_load_image_w(h, path, 0); }
 
 /* 0.4: stan rysowania obrazu ustawiany przez silver_image_xform (jak silver_image_filter, na czas jednego rysowania):
  * g_img_xf bity 0..1 = dodatkowy obrót w ćwiartkach (cw), bit 2 = dodatkowe odbicie poziome, bit 3 = ignoruj EXIF (none);
@@ -2345,7 +2521,7 @@ int silver_image_filter(int h, int mode) { (void)h; g_img_filter = mode; return 
 int silver_draw_image(int h, const char *path, int x, int y, int w, int rh, int a) {
     CNT(g_cnt_image);
     if (!VALID(h) || !path) return 0;
-    SilverImage *im = find_or_load_image(h, path);
+    SilverImage *im = find_or_load_image_w(h, path, w > rh ? w : rh);
     if (!im) return 0;
     if (g_img_filter == 1) SDL_SetTextureScaleMode(im->tex, SDL_ScaleModeNearest);
     else if (g_img_filter == 2) SDL_SetTextureScaleMode(im->tex, SDL_ScaleModeLinear);
@@ -2354,8 +2530,8 @@ int silver_draw_image(int h, const char *path, int x, int y, int w, int rh, int 
     SDL_Rect dst = { x, y, w, rh };
     SDL_Rect src, *sp = NULL;
     if (g_img_view[2] > 0 && g_img_view[3] > 0) {
-        src.x = im->w * g_img_view[0] / 1000; src.y = im->h * g_img_view[1] / 1000;
-        src.w = im->w * g_img_view[2] / 1000; src.h = im->h * g_img_view[3] / 1000;
+        src.x = im->tw * g_img_view[0] / 1000; src.y = im->th * g_img_view[1] / 1000;
+        src.w = im->tw * g_img_view[2] / 1000; src.h = im->th * g_img_view[3] / 1000;
         if (src.w < 1) src.w = 1;
         if (src.h < 1) src.h = 1;
         sp = &src;
@@ -2449,7 +2625,7 @@ int silver_draw_tiled(int h, int kind, const char *src, int cx, int cy, int cw, 
     if (kind == 1) {
         tex = gradient_texture(sw, src, tw, th);
     } else {
-        SilverImage *im = find_or_load_image(h, src);
+        SilverImage *im = find_or_load_image_w(h, src, tw > th ? tw : th);
         if (im) {
             tex = im->tex;
             if (g_img_filter == 1) SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
@@ -2604,6 +2780,7 @@ int silver_draw_part(int h, int kind, const char *src, int nat_w, int nat_h, int
     if (sscanf(piece, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7],
                &v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &v[14], &v[15]) != 16) return 0;
     SilverWindow *sw = &g_windows[h];
+    double bi_kx = 1.0, bi_ky = 1.0;
     SDL_Texture *tex = NULL;
     float k = 1.0f;     /* skala źródła → tekstura */
     if (kind == 1) {
@@ -2613,13 +2790,16 @@ int silver_draw_part(int h, int kind, const char *src, int nat_w, int nat_h, int
         SilverImage *im = find_or_load_image(h, src);
         if (im) {
             tex = im->tex;
+            if (im->w > 0 && im->h > 0) { bi_kx = (double)im->tw / im->w; bi_ky = (double)im->th / im->h; }
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
             if (g_img_filter == 1) SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
             else if (g_img_filter == 2) SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
         }
     }
     if (!tex) return 0;
-    int sx = v[0], sy = v[1], sw_ = v[2], sh_ = v[3];
+    int sx = (int)(v[0] * bi_kx), sy = (int)(v[1] * bi_ky), sw_ = (int)(v[2] * bi_kx + 0.5), sh_ = (int)(v[3] * bi_ky + 0.5);   /* źródło w pikselach tekstury (obraz mógł zostać zmniejszony) */
+    if (sw_ < 1 && v[2] > 0) sw_ = 1;
+    if (sh_ < 1 && v[3] > 0) sh_ = 1;
     int dx = v[4], dy = v[5], dw = v[6], dh = v[7];
     int tw = v[8], th = v[9], tx = v[10], ty = v[11], stx = v[12], sty = v[13], repx = v[14], repy = v[15];
     if (sw_ < 1 || sh_ < 1 || dw < 1 || dh < 1 || tw < 1 || th < 1) return 1;
@@ -3410,4 +3590,40 @@ const char *silver_system_theme(void) {
 #endif
     strcpy(buf, dark ? "dark" : "light");
     return buf;
+}
+
+
+/* ---- 0.5.2: areny pamięci dla relayoutu --------------------------------------------------------------------------------------------------
+ * Runtime H# nie zwalnia obiektów (brak GC), więc każdy relayout zostawiał ~20–60 MB śmieci (style, pudełka, napisy), a monitor systemu
+ * (odświeżenie co 2 s) w minutę dobijał do ~1,8 GB. Relayout alokuje teraz w arenie runtime'u (hsh_arena_*), którą powłoka zwalnia hurtowo,
+ * gdy nic w App na nią nie wskazuje (patrz arena_collect w app.h#). SILVER_ARENA_POISON=1 wypełnia zwalnianą arenę wzorcem 0xDD, żeby
+ * błąd „użycie po zwolnieniu” wyszedł od razu w testach, a nie jako cichy śmieć. */
+extern void *hsh_arena_new_kind(unsigned long cap, long kind);
+extern void hsh_arena_free(void *a);
+extern void hsh_arena_push_current(void *a);
+extern void *hsh_arena_pop_current(void);
+typedef struct SilverArena { unsigned char *base; unsigned long cap; unsigned long used; long kind; struct SilverArena *prev; } SilverArena;
+static unsigned long g_arena_bytes = 0;
+long silver_arena_begin(long cap) {
+#ifdef __GLIBC__
+    /* Bloki areny (8 MB) mają wracać do systemu przy zwolnieniu. Domyślny, dynamiczny próg mmap glibc rośnie po każdym zwolnieniu
+     * dużego bloku, więc kolejne areny lądowały na stercie (brk) i fragmentowały ją — RSS rósł mimo zwalniania. Stały próg wyłącza tę adaptację. */
+    static int tuned = 0;
+    if (!tuned) { tuned = 1; mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024); mallopt(M_TRIM_THRESHOLD, 16 * 1024 * 1024); }
+#endif
+    void *a = hsh_arena_new_kind((unsigned long)cap, 0);
+    if (!a) return 0;
+    hsh_arena_push_current(a);
+    return (long)a;
+}
+void silver_arena_end(void) { (void)hsh_arena_pop_current(); }
+long silver_arena_release(long h) {
+    SilverArena *a = (SilverArena *)h;
+    if (!a) return 0;
+    long total = 0;
+    int poison = getenv("SILVER_ARENA_POISON") != NULL;
+    for (SilverArena *b = a; b; b = b->prev) { total += (long)b->used; if (poison && b->base) memset(b->base, 0xDD, b->cap); }
+    hsh_arena_free(a);
+    g_arena_bytes += (unsigned long)total;
+    return total;
 }
