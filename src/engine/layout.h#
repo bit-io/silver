@@ -10,6 +10,7 @@ mod typo
 mod shape
 mod anchor
 use "std -> conv" from "conv"
+use "std -> fs" from "fs"
 
 pub struct LayoutBox is
     pub node_id: int
@@ -673,9 +674,13 @@ pub fn compute_styles_a(d: dom::Dom, sheet: css::Stylesheet, ix: css::Interactio
     let animating: bool = array_len(act.starts) > 0 || array_len(act.t_ids) > 0
     let n: int = array_len(d.nodes)
     let mut styles: [style::ComputedStyle] = []
+    ;; Jeden współdzielony styl domyślny dla wszystkich wpisów: DOM zawiera martwe (removed) węzły, których liczba tylko rośnie
+    ;; (Svelte tworzy i usuwa setki węzłów przy każdej zmianie UI), a root_style() to dziesiątki alokacji — dawniej płaciliśmy
+    ;; za KAŻDY węzeł w tablicy, żywy czy nie, przy każdym przebiegu. Wpisy żywych węzłów są podmieniane (nie mutowane w miejscu).
+    let dflt_st: style::ComputedStyle = style::root_style()
     let mut i: int = 0
     while i < n is
-        styles = array_push(styles, style::root_style())
+        styles = array_push(styles, dflt_st)
         i += 1
     end
     if n == 0 is return styles end
@@ -5895,7 +5900,16 @@ fn place_abs(cx: LayoutCtx, id: int, boxes: [LayoutBox], doc_h: int) -> [LayoutB
         force = bw - st.left - st.right - mlz - mrz
         if force < own_h is force = own_h end
     end
-    let res: BlockRes = layout_block(cx, id, 0, 0, bw, bh, force, true)
+    ;; 0.5.2: top + bottom przy height:auto narzuca wysokość (jak left + right szerokość): blok sam policzy przycinanie, przewijanie i
+    ;; content_h przez ten sam mechanizm force_h co flex. Samo powiększenie pudełka po fakcie nie przycinało zawartości wyższej od kontenera
+    ;; (przewijany panel typu `absolute top-0 bottom-0 overflow-y-auto` rysował wszystko poza oknem).
+    let mut cxa: LayoutCtx = cx
+    if st.top != auto_v() && st.bottom != auto_v() && style::size_of(st.height, st.height_pct, st.height_mode, bh) < 0 is
+        let hb: int = bh - st.top - st.bottom - m_or_zero(st.mar_top) - m_or_zero(st.mar_bottom)
+        let hb2: int = if hb < 0 then 0 else hb
+        cxa = LayoutCtx { dom: cx.dom, styles: cx.styles, win: cx.win, vw: cx.vw, vh: cx.vh, scrolls: cx.scrolls, floats: cx.floats, excl: cx.excl, force_id: id, force_h: hb2 }
+    end
+    let res: BlockRes = layout_block(cxa, id, 0, 0, bw, bh, force, true)
     let mut x: int = bx + mlz
     if st.left != auto_v() is
         x = bx + st.left + mlz
@@ -7705,7 +7719,11 @@ fn make_first_letter(gs0: GenState, sheet: css::Stylesheet, ix: css::Interaction
     d2 = dom::new_node(d2, pid, "text")
     let lid: int = array_len(d2.nodes) - 1
     d2.nodes[lid].text = string_slice(t, sp[1], sp[1] + sp[0])
-    d2.nodes[tid].text = string_slice(t, sp[1] + sp[0], string_len(t))
+    let rest: string = string_slice(t, sp[1] + sp[0], string_len(t))
+    d2.nodes[tid].text = rest
+    ;; Reszta słowa przylega do litery z ::first-letter bez spacji (inaczej układ wstawia odstęp: „D ecember”); jeśli sama zaczyna się
+    ;; od białego znaku, odstęp ma zostać.
+    d2.nodes[tid].glue = string_len(rest) > 0 && !is_ws_ch(string_slice(rest, 0, 1))
     gs.d = d2
     return gs
 end
@@ -8301,6 +8319,61 @@ pub fn apply_line_grids(cx: LayoutCtx, boxes0: [LayoutBox]) -> [LayoutBox] is
     return boxes
 end
 
+;; 0.5.2: przycięcie elementu position:absolute przez przodków z overflow. Wg CSS abs jest przycinany przez przodków z overflow ≠ visible,
+;; począwszy od swojego bloku zawierającego (najbliższego pozycjonowanego przodka) w górę; nie-pozycjonowane przodki między elementem a blokiem
+;; zawierającym go nie przycinają, a position:fixed nie jest przycinany wcale. Dawniej place_abs nie nadawał żadnego clipu, więc `absolute inset-0`
+;; obrazy/warstwy w kafelkach `relative overflow-hidden` oraz w przewijanych kontenerach wychodziły poza nie.
+fn abs_find_box(boxes: [LayoutBox], node: int) -> int is
+    let mut i: int = 0
+    while i < array_len(boxes) is
+        if boxes[i].node_id == node && boxes[i].kind == "box" is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn abs_clip_rect(cx: LayoutCtx, boxes: [LayoutBox], id: int) -> [int] is
+    if cx.styles[id].position == "fixed" is return [] end
+    let mut rx0: int = 0
+    let mut ry0: int = 0
+    let mut rx1: int = 0
+    let mut ry1: int = 0
+    let mut have: bool = false
+    let mut passed: bool = false
+    let mut p: int = cx.dom.nodes[id].parent
+    let mut g: int = 0
+    while p > 0 && g < 4096 is
+        let pst: style::ComputedStyle = cx.styles[p]
+        if !passed && pst.position != "static" && pst.position != "" is passed = true end
+        if passed && (pst.overflow_x != "visible" || pst.overflow_y != "visible") is
+            let bi: int = abs_find_box(boxes, p)
+            if bi >= 0 is
+                let b: LayoutBox = boxes[bi]
+                let ax0: int = b.x + pst.bl
+                let ay0: int = b.y + pst.bt
+                let ax1: int = b.x + b.w - pst.br
+                let ay1: int = b.y + b.h - pst.bb
+                if !have is
+                    rx0 = ax0
+                    ry0 = ay0
+                    rx1 = ax1
+                    ry1 = ay1
+                    have = true
+                else is
+                    if ax0 > rx0 is rx0 = ax0 end
+                    if ay0 > ry0 is ry0 = ay0 end
+                    if ax1 < rx1 is rx1 = ax1 end
+                    if ay1 < ry1 is ry1 = ay1 end
+                end
+            end
+        end
+        p = cx.dom.nodes[p].parent
+        g += 1
+    end
+    if !have is return [] end
+    return [rx0, ry0, if rx1 > rx0 then rx1 - rx0 else 0, if ry1 > ry0 then ry1 - ry0 else 0]
+end
+
 fn layout_core(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h: int, win_handle: int,
                ix: css::InteractionState, scrolls: [int], act: anim::AnimCtx) -> LayoutResult is
     if array_len(d0.nodes) == 0 is return LayoutResult { boxes: [], height: 0 } end
@@ -8329,7 +8402,10 @@ fn layout_core(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h
             p = d.nodes[p].parent
         end
         if hidden is continue end
+        let nb0: int = array_len(boxes)
         boxes = place_abs(cx, id, boxes, doc_h)
+        let acr: [int] = abs_clip_rect(cx, boxes, id)
+        if array_len(acr) == 4 && array_len(boxes) > nb0 is boxes = apply_clip(boxes, nb0, acr[0], acr[1], acr[2], acr[3]) end
     end
     boxes = apply_effects(cx, boxes)
     boxes = mark_sticky(cx, boxes)
