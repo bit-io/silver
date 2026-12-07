@@ -562,8 +562,57 @@
   });
   def('textContent_', function () { return ''; });
   def('outerHTML', function () { return outerOf(this.__r); });
-  def('value', function () { return this.__r.a.value !== undefined ? this.__r.a.value : (this.__r.t === 'textarea' ? textOf(this.__r) : ''); },
+  // <select>/<option>: options, selectedIndex, selectedOptions, option.selected/value. Svelte (bind:value / value=) woła select_option(),
+  // które iteruje po select.options — bez tego każda zmiana wartości <select> kończyła się TypeError i zrywała renderowanie panelu.
+  function selOptions(r) {
+    var out = [];
+    (function walk(n) {
+      n.k.forEach(function (cid) {
+        var c = rec(cid); if (!c) return;
+        if (c.t === 'option') out.push(c); else if (c.t === 'optgroup') walk(c);
+      });
+    })(r);
+    return out;
+  }
+  function optValue(o) { return o.a.value !== undefined ? String(o.a.value) : textOf(o).replace(/\s+/g, ' ').trim(); }
+  function selIndex(r) {
+    var opts = selOptions(r);
+    if (r.a.value !== undefined) { for (var i = 0; i < opts.length; i++) if (optValue(opts[i]) === String(r.a.value)) return i; }
+    for (var j = 0; j < opts.length; j++) if ('selected' in opts[j].a) return j;
+    return r.a.value !== undefined ? -1 : (opts.length ? 0 : -1);
+  }
+  function selectOf(r) { var p = rec(r.p); while (p && p.t !== 'select' && p.t !== 'root') p = rec(p.p); return p && p.t === 'select' ? p : null; }
+  function setSelectValue(sel, val) { sel.a.value = val; queueOp({ o: 'value', n: sel.i, v: val }); }
+  def('value', function () {
+      var r = this.__r;
+      if (r.t === 'option') return optValue(r);
+      if (r.t === 'select') { var i = selIndex(r); return i >= 0 ? optValue(selOptions(r)[i]) : ''; }
+      return r.a.value !== undefined ? r.a.value : (r.t === 'textarea' ? textOf(r) : '');
+    },
     function (v) { this.__r.a.value = String(v); queueOp({ o: 'value', n: this.__r.i, v: String(v) }); });
+  def('options', function () { return this.__r.t === 'select' ? selOptions(this.__r).map(wrap) : undefined; });
+  def('selectedIndex', function () { return this.__r.t === 'select' ? selIndex(this.__r) : -1; }, function (v) {
+    var r = this.__r; if (r.t !== 'select') return;
+    var opts = selOptions(r); v = Number(v);
+    opts.forEach(function (o, i) { if (i === v) setAttr(o, 'selected', ''); else if ('selected' in o.a) removeAttr(o, 'selected'); });
+    setSelectValue(r, v >= 0 && v < opts.length ? optValue(opts[v]) : '');
+  });
+  def('selectedOptions', function () {
+    var r = this.__r; if (r.t !== 'select') return undefined;
+    var i = selIndex(r); return i >= 0 ? [wrap(selOptions(r)[i])] : [];
+  });
+  def('selected', function () {
+      var r = this.__r; if (r.t !== 'option') return false;
+      var p = selectOf(r); if (p) return selOptions(p)[selIndex(p)] === r;
+      return 'selected' in r.a;
+    },
+    function (v) {
+      var r = this.__r; if (r.t !== 'option') return;
+      if (v) { setAttr(r, 'selected', ''); var p = selectOf(r); if (p) setSelectValue(p, optValue(r)); }
+      else removeAttr(r, 'selected');
+    });
+  def('index', function () { var p = selectOf(this.__r); return p ? selOptions(p).indexOf(this.__r) : 0; });
+  def('text', function () { return this.__r.t === 'option' ? textOf(this.__r).replace(/\s+/g, ' ').trim() : ''; });
   def('checked', function () { return 'checked' in this.__r.a; }, function (v) { setAttr(this.__r, 'checked', v ? '' : false); });
   def('disabled', function () { return 'disabled' in this.__r.a; }, function (v) { setAttr(this.__r, 'disabled', v ? '' : false); });
   def('hidden', function () { return 'hidden' in this.__r.a; }, function (v) {
@@ -582,7 +631,62 @@
   }, function (v) { setAttr(this.__r, 'type', v); });
   def('name', function () { return this.__r.a.name || ''; }, function (v) { setAttr(this.__r, 'name', v); });
   def('href', function () { return this.__r.a.href || ''; }, function (v) { setAttr(this.__r, 'href', v); });
-  def('src', function () { return this.__r.a.src || ''; }, function (v) { setAttr(this.__r, 'src', v); });
+  def('src', function () { return this.__r.a.src || ''; }, function (v) { setAttr(this.__r, 'src', v); if (this.__r.t === 'img') imgProbeSoon(this.__r); });
+
+  // ---- 0.5.2: Image / HTMLImageElement — zdarzenia load/error, naturalWidth/Height, complete, decode() ----
+  // Bez tego `new Image()` rzucało ReferenceError (frontend sprawdzał tak istnienie tapety). Obraz sprawdza H# (`__image_probe`):
+  // ładuje go do tego samego cache co rysowanie, więc późniejsze malowanie nie dekoduje pliku drugi raz. Ścieżki plików i pliki wbudowane
+  // (VFS); adresy http(s)/data/blob kończą się zdarzeniem error (Silver rysuje obrazy ze ścieżek i adresów data:).
+  function imgPathOf(src) {
+    src = String(src || '');
+    if (/^(https?|blob):/i.test(src)) return null;
+    if (/^data:/i.test(src)) return src;          // 0.5.2: loader natywny dekoduje data: URL
+    if (src.indexOf('file://') === 0) src = src.slice(7);
+    try { return decodeURIComponent(src); } catch (e) { return src; }
+  }
+  function imgProbeSoon(r) {
+    var tok = r.imgTok = (r.imgTok || 0) + 1;
+    r.complete = false;
+    g.setTimeout(function () {
+      if (r.imgTok !== tok) return;
+      // zwykłe <img> sprawdzamy tylko, gdy ktoś słucha load/error (inaczej zbędny koszt przy każdej ikonie)
+      if (!r.isImage && !(r.l && (r.l.load || r.l.error))) { r.complete = true; return; }
+      var done = function (w, h) {
+        if (r.imgTok !== tok) return;
+        r.nw = w | 0; r.nh = h | 0; r.complete = true;
+        var ev = makeEvent(w > 0 ? 'load' : 'error', {});
+        ev.bubbles = false;
+        ev.target = wrap(r);
+        fire(r, ev, false);
+      };
+      var path = imgPathOf(r.a.src);
+      if (!r.a.src) { r.nw = 0; r.nh = 0; r.complete = true; return; }
+      if (path === null) { done(0, 0); return; }
+      invoke('__image_probe', { path: path }).then(function (res) { done(res && res.w, res && res.h); }, function () { done(0, 0); });
+    }, 0);
+  }
+  def('naturalWidth', function () { return this.__r.nw | 0; });
+  def('naturalHeight', function () { return this.__r.nh | 0; });
+  def('complete', function () { var r = this.__r; return r.t === 'img' ? (r.complete !== false) : true; });
+  def('currentSrc', function () { return this.__r.a.src || ''; });
+  P.decode = function () {
+    var r = this.__r;
+    return new Promise(function (resolve, reject) {
+      var fin = function () { (r.nw | 0) > 0 ? resolve() : reject(new Error('EncodingError: obraz nie został wczytany')); };
+      if (r.complete !== false && r.imgTok) { fin(); return; }
+      addL(r, 'load', function () { resolve(); }, { once: true });
+      addL(r, 'error', function () { reject(new Error('EncodingError: obraz nie został wczytany')); }, { once: true });
+    });
+  };
+  g.Image = function Image(w, h) {
+    var el = document.createElement('img');
+    if (w !== undefined) setAttr(el.__r, 'width', w);
+    if (h !== undefined) setAttr(el.__r, 'height', h);
+    el.__r.isImage = true;
+    return el;
+  };
+  g.Image.prototype = Element.prototype;
+  try { Object.defineProperty(g.Image, Symbol.hasInstance, { value: function (v) { return !!v && typeof v === 'object' && v.nodeType === 1 && v.tagName === 'IMG'; } }); } catch (e) { }
   def('placeholder', function () { return this.__r.a.placeholder || ''; }, function (v) { setAttr(this.__r, 'placeholder', v); });
   def('title', function () { return this.__r.a.title || ''; }, function (v) { setAttr(this.__r, 'title', v); });
   def('parentNode', function () { return wrap(rec(this.__r.p)); });
@@ -694,6 +798,18 @@
     return wrap(clone(this.__r));
   };
   P.getBoundingClientRect = function () { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; };
+  // 0.5.2: Silver nie ma Canvas 2D/WebGL — getContext() zwraca null (tak robi przeglądarka bez obsługi danego kontekstu), zamiast
+  // „TypeError: not a function". Biblioteki (np. xterm.js przy starcie) sprawdzają wynik i przechodzą na ścieżkę bez canvasu.
+  P.getContext = function () { return null; };
+  // 0.5.2: Element.replaceChildren(...nodes) — używa go m.in. xterm.js (DOM renderer) przy każdym odświeżeniu wiersza
+  if (!P.replaceChildren) P.replaceChildren = function () {
+    while (this.firstChild) this.removeChild(this.firstChild);
+    for (var i = 0; i < arguments.length; i++) {
+      var n = arguments[i];
+      this.appendChild(typeof n === 'string' ? document.createTextNode(n) : n);
+    }
+  };
+  P.toDataURL = function () { return 'data:,'; };
   P.getClientRects = function () { return []; };
   P.scrollIntoView = function () { queueOp({ o: 'scrollinto', n: this.__r.i }); };
   P.attachShadow = function () { return this; };
@@ -703,7 +819,7 @@
   P.blur = function () { queueOp({ o: 'blur', n: this.__r.i }); };
   P.click = function () { queueOp({ o: 'click', n: this.__r.i }); };
   P.addEventListener = function (type, fn, opts) { addL(this.__r, type, fn, opts); };
-  P.removeEventListener = function (type, fn) { removeL(this.__r, type, fn); };
+  P.removeEventListener = function (type, fn, opts) { removeL(this.__r, type, fn, opts); };
   P.dispatchEvent = function (ev) { ev.target = this; fire(this.__r, ev, true); return true; };
 
   // ---- nasłuchiwanie ----
@@ -714,23 +830,37 @@
     }
   }
   var winL = { l: null };
+  // 0.5.2: pełny przepływ zdarzeń DOM — faza capture (window → … → rodzic), cel, bąbelkowanie. `capture` (true albo {capture:true}) rozróżnia
+  // dwa zestawy słuchaczy tego samego typu i tej samej funkcji (jak w przeglądarce). capCount pozwala pominąć fazę capture, gdy nikt jej nie używa.
+  var capCount = 0;
+  function isCap(opts) { return opts === true || !!(opts && typeof opts === 'object' && opts.capture); }
   function addL(r, type, fn, opts) {
     if (typeof fn !== 'function') return;
     if (!r.l) r.l = {};
-    (r.l[type] = r.l[type] || []).push({ fn: fn, once: !!(opts && (opts === true ? false : opts.once)) });
+    var cap = isCap(opts), arr = (r.l[type] = r.l[type] || []);
+    for (var i = 0; i < arr.length; i++) if (arr[i].fn === fn && arr[i].cap === cap) return;   // duplikat (type, fn, capture) jest ignorowany
+    if (cap) capCount++;
+    arr.push({ fn: fn, cap: cap, once: !!(opts && opts !== true && typeof opts === 'object' && opts.once) });
   }
-  function removeL(r, type, fn) {
+  function removeL(r, type, fn, opts) {
     if (!r.l || !r.l[type]) return;
-    r.l[type] = r.l[type].filter(function (e) { return e.fn !== fn; });
+    var cap = isCap(opts);
+    r.l[type] = r.l[type].filter(function (e) { var hit = e.fn === fn && e.cap === cap; if (hit && e.cap) capCount--; return !hit; });
   }
-  function callL(holder, ev) {
+  // phase: 'c' = tylko capture, 'b' = tylko bąbelkowanie, 't' = cel (najpierw capture, potem pozostałe)
+  function callL(holder, ev, phase) {
     var arr = holder.l && holder.l[ev.type];
     if (!arr) return;
     arr = arr.slice();
-    for (var i = 0; i < arr.length; i++) {
-      if (arr[i].once) removeL(holder, ev.type, arr[i].fn);
-      try { arr[i].fn.call(holder.el || g, ev); } catch (e) { console.error(e); }
-      if (ev.__stopImmediate) break;
+    var passes = phase === 't' ? [true, false] : [phase === 'c'];
+    for (var pi = 0; pi < passes.length; pi++) {
+      for (var i = 0; i < arr.length; i++) {
+        var e = arr[i];
+        if (phase && e.cap !== passes[pi]) continue;
+        if (e.once) removeL(holder, ev.type, e.fn, e.cap);
+        try { e.fn.call(holder.el || g, ev); } catch (er) { console.error(er); }
+        if (ev.__stopImmediate) return;
+      }
     }
   }
   var NO_BUBBLE = { mouseenter: 1, mouseleave: 1, focus: 1, blur: 1, load: 1, DOMContentLoaded: 0 };
@@ -740,24 +870,46 @@
     g.event = ev;
     try { fireInner(target, ev, bubbles); } finally { g.event = prevEvent; }
   }
+  function holderEl(r) { return r === winL ? g : (r.t === 'root' ? document : wrap(r)); }
   function fireInner(target, ev, bubbles) {
     setCT(ev, null);
-    var r = target;
-    while (r) {
-      setCT(ev, r.t === 'root' ? document : wrap(r));
-      callL(r, ev);
-      if (ev.__stop || !bubbles) return;
-      r = rec(r.p);
+    var chain = [], r = target, guard = 0;
+    while (r && guard++ < 10000) { chain.push(r); r = r === winL ? null : rec(r.p); }
+    var i;
+    if (capCount > 0) {                                   // faza 1: capture (window → korzeń → … → rodzic celu)
+      ev.eventPhase = 1;
+      if (target !== winL) { setCT(ev, g); callL(winL, ev, 'c'); if (ev.__stop) return; }
+      for (i = chain.length - 1; i >= 1; i--) { setCT(ev, holderEl(chain[i])); callL(chain[i], ev, 'c'); if (ev.__stop) return; }
     }
-    if (!ev.__stop) { setCT(ev, g); callL(winL, ev); }
+    ev.eventPhase = 2;                                    // faza 2: cel
+    setCT(ev, holderEl(chain[0])); callL(chain[0], ev, capCount > 0 ? 't' : undefined);
+    if (ev.__stop || !bubbles) return;
+    ev.eventPhase = 3;                                    // faza 3: bąbelkowanie
+    for (i = 1; i < chain.length; i++) { setCT(ev, holderEl(chain[i])); callL(chain[i], ev, capCount > 0 ? 'b' : undefined); if (ev.__stop) return; }
+    if (target !== winL) { setCT(ev, g); callL(winL, ev, capCount > 0 ? 'b' : undefined); }
   }
   function makeEvent(type, d) {
     var ev = {
       type: type, bubbles: !NO_BUBBLE[type], cancelable: true, defaultPrevented: false, timeStamp: g.performance.now(),
       preventDefault: function () { this.defaultPrevented = true; },
       stopPropagation: function () { this.__stop = true; },
-      stopImmediatePropagation: function () { this.__stop = true; this.__stopImmediate = true; }
+      stopImmediatePropagation: function () { this.__stop = true; this.__stopImmediate = true; },
+      // 0.5.2: Svelte 5 (delegowane zdarzenia) i inne biblioteki idą po ścieżce z composedPath(); bez niej wołały handler
+      // tylko na trafionym węźle (np. <svg> w <button>), więc przyciski z ikonami reagowały „losowo”.
+      composedPath: function () {
+        var t = this.target, out = [];
+        if (!t) return out;
+        if (t === g) { out.push(g); return out; }
+        var r = t === document ? rec(0) : (t.__r || null);
+        var guard = 0;
+        while (r && guard++ < 10000) { out.push(r.t === 'root' ? document : wrap(r)); r = rec(r.p); }
+        out.push(g);
+        return out;
+      }
     };
+    // cancelBubble (Svelte sprawdza je po każdym handlerze) — alias flagi stopPropagation()
+    Object.defineProperty(ev, 'cancelBubble', { configurable: true, enumerable: false,
+      get: function () { return !!this.__stop; }, set: function (v) { if (v) this.__stop = true; } });
     for (var k in d) {
       if (k === 'type' || k === 'n') continue;
       ev[k] = d[k];
@@ -810,7 +962,7 @@
     createEvent: function () { return new g.Event(''); },
     hasFocus: function () { return true; },
     addEventListener: function (type, fn, o) { var r = rec(0); if (r) addL(r, type, fn, o); },
-    removeEventListener: function (type, fn) { var r = rec(0); if (r) removeL(r, type, fn); },
+    removeEventListener: function (type, fn, o) { var r = rec(0); if (r) removeL(r, type, fn, o); },
     dispatchEvent: function (ev) { var r = rec(0); if (r) fire(r, ev, true); return true; }
   };
   g.document = document;
@@ -862,7 +1014,7 @@
   g.getComputedStyle = function (el) { return el.style; };
   g.scrollTo = function (x, y) { queueOp({ o: 'scroll', n: 0, v: (typeof x === 'object' ? x.top : y) | 0 }); };
   g.addEventListener = function (type, fn, o) { addL(winL, type, fn, o); };
-  g.removeEventListener = function (type, fn) { removeL(winL, type, fn); };
+  g.removeEventListener = function (type, fn, o) { removeL(winL, type, fn, o); };
   g.dispatchEvent = function (ev) { setCT(ev, g); callL(winL, ev); return true; };
 
   // ---- zdarzenia z H# ----
@@ -898,7 +1050,7 @@
     }
   };
   internal['__window_info'] = function (p) { winInfo = p; g.innerWidth = p.w; g.innerHeight = p.h; g.devicePixelRatio = (p.scale || 100) / 100; };
-  internal['__dom_event'] = function (d) {
+  internal['__dom_event_core'] = function (d) {
     var type = d.type;
     if (type === 'focus') focusedId = d.n;
     if (type === 'blur' && focusedId === d.n) focusedId = -1;
@@ -930,6 +1082,21 @@
     // Synchroniczna wymiana: H# odczytuje wynik i pomija domyślną akcję (klik, submit, klawisz…)
     return ev.defaultPrevented ? 1 : 0;
   };
+  // 0.5.2: zdarzenia wskaźnika. Silver emituje tylko mouse*; biblioteki (m.in. Svelte/Pointer Events) słuchają pointer*, które przeglądarka wysyła
+  // tuż przed odpowiednim zdarzeniem myszy. Wynik: 1, gdy którekolwiek z pary wywołało preventDefault().
+  var POINTER_OF = { mousedown: 'pointerdown', mouseup: 'pointerup', mousemove: 'pointermove' };
+  internal['__dom_event'] = function (d) {
+    var pr = 0;
+    if (POINTER_OF[d.type]) {
+      var d2 = {};
+      for (var k in d) d2[k] = d[k];
+      d2.type = POINTER_OF[d.type]; d2.pointerType = 'mouse'; d2.pointerId = 1; d2.isPrimary = true;
+      pr = internal['__dom_event_core'](d2);
+    }
+    var mr = internal['__dom_event_core'](d);
+    return (pr || mr) ? 1 : 0;
+  };
+  if (!P.setPointerCapture) { P.setPointerCapture = function () {}; P.releasePointerCapture = function () {}; P.hasPointerCapture = function () { return false; }; }
 
   // =====================================================================
   // 0.3: rozszerzenia — układ (rects), obserwatory, Shadow DOM, Custom Elements, storage,
