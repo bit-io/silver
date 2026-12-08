@@ -6826,6 +6826,7 @@ struct GenState is
     pub qd:         int        ;; 0.4: głębokość zagnieżdżenia cudzysłowów
     pub sn:         [string]   ;; string-set: nazwy napisów (najnowsze przypisanie wygrywa)
     pub sv:         [string]   ;; string-set: wartości napisów
+    pub need_decls: bool       ;; 0.5.4: czy gen_walk ma w ogóle dopasowywać reguły do elementu (liczniki, quotes, string-set, scroll-marker-group)
 end
 
 pub fn unquote(v: string) -> string is
@@ -7147,7 +7148,7 @@ pub fn string_assignments(d: dom::Dom, sheet: css::Stylesheet, ix: css::Interact
         i += 1
         if id <= 0 || d.nodes[id].removed || d.nodes[id].tag == "text" is continue end
         let decls: [css::CssDecl] = css::matching_decls_ctx(sheet, d, id, ix)
-        let gs0: GenState = GenState { d: d, cn: [], cv: [], co: [], has_before: false, has_after: false, has_fl: false, qv: "", qd: 0, sn: [], sv: [] }
+        let gs0: GenState = GenState { d: d, cn: [], cv: [], co: [], has_before: false, has_after: false, has_fl: false, qv: "", qd: 0, sn: [], sv: [], need_decls: true }
         let gs1: GenState = apply_string_set(gs0, decls, id)
         let mut k: int = 0
         while k < array_len(gs1.sn) is
@@ -7542,7 +7543,8 @@ fn gen_walk(gs0: GenState, sheet: css::Stylesheet, ix: css::InteractionState, id
     if depth > 80 is return gs end
     let node: dom::DomNode = gs.d.nodes[id]
     if node.tag == "text" || node.removed || node.pseudo != "" is return gs end
-    let decls: [css::CssDecl] = css::matching_decls_ctx(sheet, gs.d, id, ix)
+    ;; 0.5.4: bez reguł liczników/quotes/string-set/scroll-marker-group to był zbędny pełny przebieg dopasowania selektorów po każdym elemencie
+    let decls: [css::CssDecl] = if gs.need_decls then css::matching_decls_ctx(sheet, gs.d, id, ix) else []
     gs = apply_counter_decls(gs, decls, node.parent)
     gs = apply_string_set(gs, decls, id)
     let saved_qv: string = gs.qv
@@ -7579,12 +7581,17 @@ fn sheet_pelem_flags(sheet: css::Stylesheet) -> [bool] is
     let mut i: int = 0
     while i < array_len(sheet.rules) is
         let r: css::CssRule = sheet.rules[i]
-        if r.pelem == "before" is b = true end
-        if r.pelem == "after" is a = true end
+        ;; 0.5.4: węzły ::before/::after powstają tylko, gdy jakaś reguła pseudo-elementu deklaruje `content`. Tailwind ma
+        ;; `*,:after,:before{--tw-…}` (same zmienne) — dawniej to wystarczało, by dla KAŻDEGO elementu tworzyć dwa tymczasowe węzły,
+        ;; dopasowywać do nich wszystkie reguły i je wyrzucać (z kopią całego DOM-u na starcie), przy każdym relayoucie.
+        let is_b: bool = r.pelem == "before"
+        let is_a: bool = r.pelem == "after"
         let mut j: int = 0
         while j < array_len(r.decls) is
             let p: string = r.decls[j].prop
-            if p == "counter-reset" || p == "counter-increment" || p == "counter-set" || p == "scroll-marker-group" is counters = true end
+            if p == "content" && is_b is b = true end
+            if p == "content" && is_a is a = true end
+            if p == "counter-reset" || p == "counter-increment" || p == "counter-set" || p == "scroll-marker-group" || p == "string-set" || p == "quotes" is counters = true end
             j += 1
         end
         i += 1
@@ -7597,7 +7604,7 @@ pub fn gen_pseudo(d0: dom::Dom, sheet: css::Stylesheet, ix: css::InteractionStat
     let fl: [bool] = sheet_pelem_flags(sheet)
     if !fl[0] && !fl[1] && !fl[2] && !sheet_has_pelem(sheet, "first-letter") is return d0 end
     let d: dom::Dom = dom::deep_copy(d0)
-    let gs: GenState = GenState { d: d, cn: [], cv: [], co: [], has_before: fl[0], has_after: fl[1], has_fl: sheet_has_pelem(sheet, "first-letter"), qv: "", qd: 0, sn: [], sv: [] }
+    let gs: GenState = GenState { d: d, cn: [], cv: [], co: [], has_before: fl[0], has_after: fl[1], has_fl: sheet_has_pelem(sheet, "first-letter"), qv: "", qd: 0, sn: [], sv: [], need_decls: fl[2] }
     let out: GenState = gen_walk(gs, sheet, ix, 0, 0)
     return out.d
 end
@@ -8092,7 +8099,16 @@ end
 ;; Dwa przebiegi: pierwszy ustala położenie elementów wyłączających, drugi układa treść z uwzględnieniem wykluczeń.
 pub fn layout_full_a(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h: int, win_handle: int,
                      ix: css::InteractionState, scrolls: [int], act: anim::AnimCtx) -> LayoutResult is
-    let r: LayoutResult = layout_full_b(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act)
+    return layout_full_pre(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act, [])
+end
+
+;; 0.5.4: jak layout_full_a, ale z już policzonymi stylami (`pre`, wynik compute_styles dla tego samego DOM i stanu bez animacji).
+;; Przy włączonym ruchu (transition/animation — w Blue zawsze) relayout liczył style dwa razy: raz do wykrycia przejść, drugi raz
+;; w layout_core, z identycznym wynikiem, gdy nic się nie animuje. `pre` jest użyte tylko w pierwszym przebiegu layoutu i tylko wtedy,
+;; gdy pasuje do DOM po gen_pseudo (ta sama liczba węzłów, brak <ruby>) oraz act nie niesie animacji; inaczej style liczą się jak dawniej.
+pub fn layout_full_pre(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h: int, win_handle: int,
+                       ix: css::InteractionState, scrolls: [int], act: anim::AnimCtx, pre: [style::ComputedStyle]) -> LayoutResult is
+    let r: LayoutResult = layout_full_b_pre(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act, pre)
     let ex: [int] = exclusion_rects(r.boxes)
     if array_len(ex) == 0 is return r end
     let mut ix2: css::InteractionState = css::copy_interaction(ix)
@@ -8102,11 +8118,16 @@ end
 
 fn layout_full_b(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h: int, win_handle: int,
                  ix: css::InteractionState, scrolls: [int], act: anim::AnimCtx) -> LayoutResult is
+    return layout_full_b_pre(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act, [])
+end
+
+fn layout_full_b_pre(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h: int, win_handle: int,
+                     ix: css::InteractionState, scrolls: [int], act: anim::AnimCtx, pre: [style::ComputedStyle]) -> LayoutResult is
     if array_len(d0.nodes) == 0 || !css::sheet_has_cq(sheet) is
-        return layout_core(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act)
+        return layout_core_pre(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act, pre)
     end
     ;; @container: przebieg 1 mierzy kontenery, przebieg 2 ewaluuje zapytania względem ich rozmiarów
-    let r1: LayoutResult = layout_core(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act)
+    let r1: LayoutResult = layout_core_pre(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act, pre)
     let n: int = array_len(d0.nodes)
     let mut cw: [int] = []
     let mut ch: [int] = []
@@ -8376,9 +8397,27 @@ end
 
 fn layout_core(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h: int, win_handle: int,
                ix: css::InteractionState, scrolls: [int], act: anim::AnimCtx) -> LayoutResult is
+    return layout_core_pre(d0, sheet, viewport_w, viewport_h, win_handle, ix, scrolls, act, [])
+end
+
+;; 0.5.4: patrz layout_full_pre. `pre` jest ważne tylko dla DOM bez dodanych węzłów (pseudo-elementy, ruby) i bez animacji w `act`.
+fn pre_styles_usable(d0: dom::Dom, d1: dom::Dom, act: anim::AnimCtx, pre: [style::ComputedStyle]) -> bool is
+    if array_len(pre) == 0 || array_len(pre) != array_len(d1.nodes) || array_len(d1.nodes) != array_len(d0.nodes) is return false end
+    if array_len(act.starts) > 0 || array_len(act.t_ids) > 0 is return false end
+    let mut i: int = 0
+    while i < array_len(d0.nodes) is
+        if d0.nodes[i].tag == "ruby" is return false end
+        i += 1
+    end
+    return true
+end
+
+fn layout_core_pre(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, viewport_h: int, win_handle: int,
+                   ix: css::InteractionState, scrolls: [int], act: anim::AnimCtx, pre: [style::ComputedStyle]) -> LayoutResult is
     if array_len(d0.nodes) == 0 is return LayoutResult { boxes: [], height: 0 } end
     let d1: dom::Dom = gen_pseudo(ruby_pairs(d0, sheet, ix, act), sheet, ix)
-    let styles1: [style::ComputedStyle] = used_font_fixups(d1, contents_fix_styles(d1, compute_styles_a(d1, sheet, ix, act)), win_handle)
+    let base_st: [style::ComputedStyle] = if pre_styles_usable(d0, d1, act, pre) then pre else compute_styles_a(d1, sheet, ix, act)
+    let styles1: [style::ComputedStyle] = used_font_fixups(d1, contents_fix_styles(d1, base_st), win_handle)
     let d: dom::Dom = hoist_contents(d1, styles1)
     let styles: [style::ComputedStyle] = styles1
     let cx: LayoutCtx = LayoutCtx { dom: d, styles: styles, win: win_handle, vw: viewport_w, vh: viewport_h, scrolls: scrolls, floats: [], excl: ix.excl, force_id: -1, force_h: -1 }
