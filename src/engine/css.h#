@@ -2560,3 +2560,76 @@ pub fn ua_sheet_text() -> string is
            "background: canvas; color: canvastext; border: 1px solid #888888; border-radius: 8px; padding: 16px; " +
            "box-shadow: 0 8px 32px rgba(0,0,0,0.35); max-width: 90%; z-index: 2147483000; }}"
 end
+
+;; ── 0.5.3: czy zmiana stanu interakcji (:hover/:active/:focus) w ogóle zmienia style? ───────────────────────────────────────────
+;; Dotąd każda zmiana elementu pod kursorem przy arkuszu z JAKĄKOLWIEK regułą :hover wymuszała pełny relayout (kilkadziesiąt ms
+;; i garbage), także gdy kursor przesuwał się po tekście i kontenerach, których żadna reguła stanu nie dotyczy. Tu sprawdzamy dokładnie
+;; to, co zmieniłby relayout: czy któraś reguła stanu zmienia wynik dopasowania dla węzła, którego stan się zmienił.
+;; Indeksy reguł, w których selektor zawiera :hover / :active / :focus (także :focus-within, :focus-visible).
+pub fn state_rule_list(sheet: Stylesheet) -> [int] is
+    let mut out: [int] = []
+    let mut i: int = 0
+    while i < array_len(sheet.rules) is
+        let sel: string = sheet.rules[i].selector
+        if string_find(sel, ":hover") >= 0 || string_find(sel, ":active") >= 0 || string_find(sel, ":focus") >= 0 is out = array_push(out, i) end
+        i += 1
+    end
+    return out
+end
+
+fn min_nonneg(a: int, b: int) -> int is
+    if a < 0 is return b end
+    if b < 0 is return a end
+    if a < b is return a end
+    return b
+end
+
+;; 0 = wystarczą węzły, których stan się zmienił (selektor kończy się na pseudoklasie stanu);
+;; 1 = także ich potomkowie (np. `.group:hover .x` z Tailwinda: group-hover);
+;; 2 = nie analizujemy (:has(), rodzeństwo `+`/`~`) — zawsze pełny relayout.
+pub fn state_rules_mode(sheet: Stylesheet, rules: [int]) -> int is
+    let mut mode: int = 0
+    let mut i: int = 0
+    while i < array_len(rules) is
+        let sel: string = sheet.rules[rules[i]].selector
+        if string_find(sel, ":has(") >= 0 is return 2 end
+        let p: int = min_nonneg(min_nonneg(string_find(sel, ":hover"), string_find(sel, ":active")), string_find(sel, ":focus"))
+        let n: int = string_len(sel)
+        let mut k: int = p
+        while k < n is
+            let b: int = byte_at(sel, k)
+            if b == 43 || b == 126 is return 2 end              ;; '+' '~'
+            if b == 32 || b == 62 is mode = 1 end               ;; ' ' '>'
+            k += 1
+        end
+        i += 1
+    end
+    return mode
+end
+
+;; true, gdy któraś reguła stanu dopasowuje węzeł inaczej przy stanie ix0 niż przy ix1.
+pub fn node_state_differs(sheet: Stylesheet, d: dom::Dom, rules: [int], node_id: int, ix0: InteractionState, ix1: InteractionState) -> bool is
+    if node_id < 0 || node_id >= array_len(d.nodes) is return false end
+    let node: dom::DomNode = d.nodes[node_id]
+    if node.removed is return false end
+    let target: int = if node.pseudo != "" then node.parent else node_id
+    if target < 0 is return false end
+    let count: int = array_len(sheet.rules)
+    let use_idx: bool = count >= 64
+    let mut stamp: int = 0
+    let mut marks: [int] = []
+    if use_idx is
+        if !(ix1.ridx.built && ix1.ridx.nrules == count) is ridx_build(sheet, ix1) end
+        stamp = ridx_mark(ix1, d.nodes[target])
+        marks = ix1.ridx.mark
+    end
+    let mut i: int = 0
+    while i < array_len(rules) is
+        let ri: int = rules[i]
+        i += 1
+        if use_idx && marks[ri] != stamp is continue end
+        let rule: CssRule = sheet.rules[ri]
+        if rule_matches(d, target, rule, ix0) != rule_matches(d, target, rule, ix1) is return true end
+    end
+    return false
+end
