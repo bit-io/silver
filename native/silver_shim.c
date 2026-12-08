@@ -498,16 +498,17 @@ static int silver_wl_init(SilverWindow *w) {
     return 1;
 }
 
-static void silver_wl_present(SilverWindow *w) {
+/* zwraca 0 tylko gdy oba bufory są zajęte (klatkę trzeba powtórzyć), w pozostałych przypadkach 1 */
+static int silver_wl_present(SilverWindow *w) {
     SilverWl *L = (SilverWl *)w->wl;
-    if (!L) return;
+    if (!L) return 1;
     wl_display_dispatch_queue_pending(L->dpy, L->q);
-    if (!silver_wl_sync(w)) return;
+    if (!silver_wl_sync(w)) return 1;
     int i = L->next;
     if (L->busy[i]) i = 1 - i;
-    if (L->busy[i]) { wl_display_flush(L->dpy); wl_display_dispatch_queue_pending(L->dpy, L->q); if (L->busy[i]) return; }   /* oba bufory zajęte: pomiń klatkę */
+    if (L->busy[i]) { wl_display_flush(L->dpy); wl_display_dispatch_queue_pending(L->dpy, L->q); if (L->busy[i]) return 0; }   /* oba bufory zajęte: klatka nie trafiła do kompozytora — wołający ją powtórzy */
     unsigned char *dst = L->map + (size_t)i * (size_t)L->stride * (size_t)L->h;
-    if (SDL_RenderReadPixels(w->ren, NULL, SDL_PIXELFORMAT_ARGB8888, dst, L->stride) != 0) return;
+    if (SDL_RenderReadPixels(w->ren, NULL, SDL_PIXELFORMAT_ARGB8888, dst, L->stride) != 0) return 1;
     { const char *dump = getenv("SILVER_WL_DUMP");      /* debug: zapis klatki nr 5 jako PPM (sprawdzenie, co trafia do kompozytora) */
       if (dump && dump[0] && L->frames == 5) {
           FILE *df = fopen(dump, "wb");
@@ -520,6 +521,7 @@ static void silver_wl_present(SilverWindow *w) {
     wl_surface_commit(L->surf);
     wl_display_flush(L->dpy);
     L->busy[i] = 1; L->next = 1 - i; L->frames++;
+    return 1;
 }
 
 static void silver_wl_destroy(SilverWindow *w) {
@@ -533,7 +535,7 @@ static void silver_wl_destroy(SilverWindow *w) {
 #else
 static int silver_wl_init(SilverWindow *w) { (void)w; return 0; }
 static int silver_wl_sync(SilverWindow *w) { (void)w; return 0; }
-static void silver_wl_present(SilverWindow *w) { (void)w; }
+static int silver_wl_present(SilverWindow *w) { (void)w; return 1; }
 static void silver_wl_destroy(SilverWindow *w) { (void)w; }
 #endif
 
@@ -887,6 +889,49 @@ static void box_blur_axis(Uint8 *src, Uint8 *dst, int w, int h, int r, int horiz
     }
 }
 
+/* 0.5.3: rozmycie w zmniejszonej rozdzielczości. Pełny obszar (np. okno 1000x700 px) był rozmywany sześcioma przebiegami
+ * w pełnej rozdzielczości w KAŻDEJ klatce. Rozmycie jest dolnoprzepustowe, więc wystarczy policzyć je na obrazie
+ * zmniejszonym f razy (uśrednianie bloków f x f), z promieniem r/f, i przeskalować dwuliniowo. Koszt spada ok. f*f razy. */
+static void bb_down(const Uint8 *src, int w, int h, Uint8 *dst, int sw, int sh, int f) {
+    for (int y = 0; y < sh; y++) {
+        int y0 = y * f, y1 = y0 + f; if (y1 > h) y1 = h;
+        for (int x = 0; x < sw; x++) {
+            int x0 = x * f, x1 = x0 + f; if (x1 > w) x1 = w;
+            int acc[4] = {0, 0, 0, 0}, n = 0;
+            for (int yy = y0; yy < y1; yy++) {
+                const Uint8 *p = src + ((size_t)yy * w + x0) * 4;
+                for (int xx = x0; xx < x1; xx++, p += 4, n++) { acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3]; }
+            }
+            Uint8 *d = dst + ((size_t)y * sw + x) * 4;
+            if (n < 1) n = 1;
+            for (int c = 0; c < 4; c++) d[c] = (Uint8)(acc[c] / n);
+        }
+    }
+}
+static void bb_up(const Uint8 *src, int sw, int sh, Uint8 *dst, int w, int h, int f) {
+    for (int y = 0; y < h; y++) {
+        int fy = ((2 * y + 1) * 256) / (2 * f) - 128;           /* pozycja w pikselach źródła x256 */
+        if (fy < 0) fy = 0;
+        int y0 = fy >> 8, wy = fy & 255, y1 = y0 + 1;
+        if (y0 > sh - 1) y0 = sh - 1;
+        if (y1 > sh - 1) y1 = sh - 1;
+        for (int x = 0; x < w; x++) {
+            int fx = ((2 * x + 1) * 256) / (2 * f) - 128;
+            if (fx < 0) fx = 0;
+            int x0 = fx >> 8, wx = fx & 255, x1 = x0 + 1;
+            if (x0 > sw - 1) x0 = sw - 1;
+            if (x1 > sw - 1) x1 = sw - 1;
+            const Uint8 *p00 = src + ((size_t)y0 * sw + x0) * 4, *p10 = src + ((size_t)y0 * sw + x1) * 4;
+            const Uint8 *p01 = src + ((size_t)y1 * sw + x0) * 4, *p11 = src + ((size_t)y1 * sw + x1) * 4;
+            Uint8 *d = dst + ((size_t)y * w + x) * 4;
+            for (int c = 0; c < 4; c++) {
+                int top = p00[c] * (256 - wx) + p10[c] * wx, bot = p01[c] * (256 - wx) + p11[c] * wx;
+                d[c] = (Uint8)((top * (256 - wy) + bot * wy) >> 16);
+            }
+        }
+    }
+}
+
 int silver_backdrop_blur(int h, int x, int y, int w, int hh, int radius) {
     if (!VALID(h) || w <= 0 || hh <= 0 || radius <= 0) return 0;
     SilverWindow *sw = &g_windows[h];
@@ -907,9 +952,28 @@ int silver_backdrop_blur(int h, int x, int y, int w, int hh, int radius) {
     int r = radius * sc / 100 / 2;
     if (r < 1) r = 1;
     if (r > 40) r = 40;
-    for (int pass = 0; pass < 3; pass++) {
-        box_blur_axis(a, b, rc.w, rc.h, r, 1);
-        box_blur_axis(b, a, rc.w, rc.h, r, 0);
+    int f = r >= 8 ? 4 : (r >= 4 ? 2 : 1);           /* 0.5.3: współczynnik zmniejszenia (patrz bb_down) */
+    if (getenv("SILVER_BLUR_FULL")) f = 1;           /* diagnostyka: stary tor pełnej rozdzielczości */
+    if (f > 1) {
+        int sw2 = (rc.w + f - 1) / f, sh2 = (rc.h + f - 1) / f;
+        Uint8 *s1 = (Uint8 *)malloc((size_t)sw2 * sh2 * 4), *s2 = (Uint8 *)malloc((size_t)sw2 * sh2 * 4);
+        if (s1 && s2) {
+            int rs = r / f; if (rs < 1) rs = 1;
+            bb_down(a, rc.w, rc.h, s1, sw2, sh2, f);
+            for (int pass = 0; pass < 3; pass++) {
+                box_blur_axis(s1, s2, sw2, sh2, rs, 1);
+                box_blur_axis(s2, s1, sw2, sh2, rs, 0);
+            }
+            bb_up(s1, sw2, sh2, a, rc.w, rc.h, f);
+            f = -1;                                   /* gotowe */
+        } else f = 1;
+        free(s1); free(s2);
+    }
+    if (f == 1) {
+        for (int pass = 0; pass < 3; pass++) {
+            box_blur_axis(a, b, rc.w, rc.h, r, 1);
+            box_blur_axis(b, a, rc.w, rc.h, r, 0);
+        }
     }
     SDL_Texture *tex = SDL_CreateTexture(sw->ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, rc.w, rc.h);
     if (!tex) { free(a); free(b); return 0; }
@@ -2273,7 +2337,8 @@ int silver_present(int h) {
     }
     g_dbg_frame++;
     g_cnt_clear = g_cnt_rect = g_cnt_text = g_cnt_image = g_cnt_other = 0;
-    if (g_windows[h].wl) silver_wl_present(&g_windows[h]); else SDL_RenderPresent(g_windows[h].ren);
+    if (g_windows[h].wl) return silver_wl_present(&g_windows[h]);
+    SDL_RenderPresent(g_windows[h].ren);
     return 1;
 }
 
