@@ -1733,22 +1733,44 @@ pub fn hit_test_input(boxes: [layout::LayoutBox], d: dom::Dom, px: int, py: int)
     return d.nodes[id].attr_id
 end
 
-;; Najwyższy kontener przewijany (overflow scroll/auto z nadmiarem) pod punktem.
-pub fn scroll_container_at(boxes: [layout::LayoutBox], d: dom::Dom, px: int, py: int, scroll_y: int) -> int is
+;; 0.5.4: wszystkie kontenery przewijane (overflow != visible, z nadmiarem) pod punktem, od najgłębszego do najbardziej zewnętrznego.
+;; Jeden przebieg po pudełkach (dawniej: pełny przebieg dla KAŻDEGO przodka — przy głębokim DOM i tysiącach pudełek to setki tysięcy
+;; porównań na jedno tąpnięcie kółka). Wołający przechodzi po liście, gdy wewnętrzny kontener jest na końcu (łańcuchowanie przewijania).
+pub fn scroll_containers_at(boxes: [layout::LayoutBox], d: dom::Dom, px: int, py: int, scroll_y: int) -> [int] is
+    let mut out: [int] = []
     let hit: int = hit_test_at(boxes, px, py, scroll_y)
+    if hit < 0 is return out end
+    let mut sc: [int] = []
+    let mut i: int = 0
+    while i < array_len(boxes) is
+        if boxes[i].kind == "box" && boxes[i].node_id >= 0 && boxes[i].content_h > boxes[i].h - boxes[i].st.bt - boxes[i].st.bb && style::is_scroll_container(boxes[i].st) is
+            sc = array_push(sc, boxes[i].node_id)
+        end
+        i += 1
+    end
+    if array_len(sc) == 0 is return out end
     let mut cur: int = hit
-    while cur >= 0 is
-        let mut i: int = 0
-        while i < array_len(boxes) is
-            let b: layout::LayoutBox = boxes[i]
-            i += 1
-            if b.node_id == cur && b.kind == "box" && b.content_h > b.h - b.st.bt - b.st.bb && style::is_scroll_container(b.st) is
-                return cur
+    let mut guard: int = 0
+    while cur >= 0 && guard < 10000 is
+        let mut k: int = 0
+        while k < array_len(sc) is
+            if sc[k] == cur is
+                out = array_push(out, cur)
+                break
             end
+            k += 1
         end
         cur = d.nodes[cur].parent
+        guard += 1
     end
-    return -1
+    return out
+end
+
+;; Najgłębszy kontener przewijany pod punktem (-1 = brak).
+pub fn scroll_container_at(boxes: [layout::LayoutBox], d: dom::Dom, px: int, py: int, scroll_y: int) -> int is
+    let l: [int] = scroll_containers_at(boxes, d, px, py, scroll_y)
+    if array_len(l) == 0 is return -1 end
+    return l[0]
 end
 
 ;; Wysokość maksymalnego przewinięcia kontenera.
