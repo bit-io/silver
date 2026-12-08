@@ -125,6 +125,16 @@ pub struct App is
     pub ar_live:    [int]         ;; 0.5.2: żywe areny pamięci relayoutu (zwalniane w arena_collect)
     pub fast_pending: bool        ;; 0.5.2: pudełka przesunięto szybką ścieżką — pełny relayout dogoni po chwili ciszy
     pub fast_t:     int           ;; moment ostatniego szybkiego przesunięcia (ms)
+    pub cl_t:       int           ;; 0.5.3: licznik kliknięć niezależny od SDL — czas ostatniego wciśnięcia (ms)
+    pub cl_x:       int           ;; położenie ostatniego wciśnięcia
+    pub cl_y:       int
+    pub cl_n:       int           ;; liczba kolejnych kliknięć (1 = klik, 2 = dwuklik, …) ostatniego wciśnięcia
+    pub cl_btn:     int           ;; przycisk ostatniego wciśnięcia (1 = lewy, 2 = środkowy, 3 = prawy)
+    pub cl_mods:    int           ;; modyfikatory (shift=1, ctrl=2, alt=4, meta=8) ostatniego wciśnięcia
+    pub auto_max:   bool          ;; 0.5.3: okno bez ramki i bez możliwości przesuwania/zmiany rozmiaru już zmaksymalizowano
+    pub frameless:  bool          ;; 0.5.3: ustawiono set_frameless
+    pub st_rules:   [int]         ;; 0.5.3: indeksy reguł arkusza ze stanem (:hover/:active/:focus)
+    pub st_mode:    int           ;; 0.5.3: 0 = węzły łańcucha, 1 = + potomkowie, 2 = zawsze pełny relayout (patrz css::state_rules_mode)
 
     ;; 0.3: most JS — układ dla getBoundingClientRect/obserwatorów i trwały localStorage
     pub js_layout_watch: bool
@@ -184,7 +194,7 @@ pub fn new(title: string, width: int, height: int) -> App is
         cur_cursor: "default", has_focus: true, text_input_on: false,
         prev_bg: [], prev_fg: [], prev_op: [], anims: [],
         kf_nodes: [], kf_start: [], kf_pause: [], trg: [], kf_name: [], prev_st: [], has_tl: false, tr_ids: [], tr_from: [], tr_start: [], tr_dur: [], tr_delay: [], tr_ease: [],
-        anim_busy: false, anim_wait_ms: 16, scroll_goal: -1, has_motion: false, ar_live: [], fast_pending: false, fast_t: 0,
+        anim_busy: false, anim_wait_ms: 16, scroll_goal: -1, has_motion: false, ar_live: [], fast_pending: false, fast_t: 0, cl_t: 0, cl_x: -1000, cl_y: -1000, cl_n: 0, cl_btn: 0, cl_mods: 0, auto_max: false, frameless: false, st_rules: [], st_mode: 0,
         js_layout_watch: false, js_watch_ids: [], js_last_layout: "", storage_path: "", storage_data: "{{}}", storage_dirty: false, storage_last: 0,
         dev_mode: false, mtimes: [], last_dev: 0, tick_ms: 100, last_tick: 0, last_theme: 0,
         running: false, title_set: false, js_map: [], js_loaded: 0, js_inline_done: false, js_ready: false, js_pending: 0, tasks: [], deferred: [],
@@ -753,6 +763,8 @@ fn rebuild_sheet(app: App) -> App is
     end
     a.sheet = sheet
     a.state_css = sheet_uses_state(sheet)
+    a.st_rules = css::state_rule_list(sheet)
+    a.st_mode = css::state_rules_mode(sheet, a.st_rules)
     a.has_motion = sheet_has_motion(sheet)
     a = register_fonts(a)
     a.dirty_layout = true
@@ -1993,6 +2005,7 @@ fn apply_dom_ops(a0: App, ops_raw: string) -> DomOpsRes is
         elsif kind == "blur" is
             if a.focused_node == n is a = blur_current(a) end
         elsif kind == "click" is
+            a.cl_n = 0      ;; element.click() z JS: detail 0 (nie myszą)
             a = do_click(a, n, a.mouse_x, a.mouse_y)
         elsif kind == "scrollinto" is
             let ty: int = layout::scroll_into_y(a.boxes, n)
@@ -2786,11 +2799,50 @@ fn label_target(a: App, label: int) -> int is
 end
 
 ;; Semantyka kliknięcia: widgety formularzy, etykiety, on-click, linki.
+;; 0.5.3: wspólne pola zdarzeń myszy dla JS (click/dblclick/mousedown/mouseup/contextmenu): położenie, `detail` (liczba kolejnych
+;; kliknięć — 1 klik, 2 dwuklik; 0 przy aktywacji z klawiatury lub z JS, jak w przeglądarce), `button` (0/1/2) i modyfikatory.
+;; Dotąd zdarzenie niosło tylko x/y, więc `e.detail === 2` (jedyny sposób wykrycia dwukliku w onclick, m.in. w Svelte) nigdy nie
+;; było prawdziwe, a `e.shiftKey/ctrlKey` w kliknięciu zawsze fałszywe.
+fn mouse_json(a: App, x: int, y: int) -> string is
+    let mut j: string = jsonlite::set_int(jsonlite::set_int(jsonlite::object(), "x", x), "y", y)
+    j = jsonlite::set_int(j, "detail", a.cl_n)
+    j = jsonlite::set_int(j, "button", if a.cl_btn == 3 then 2 elsif a.cl_btn == 2 then 1 else 0)
+    j = jsonlite::set_bool(j, "shift", a.cl_mods % 2 == 1)
+    j = jsonlite::set_bool(j, "ctrl", (a.cl_mods / 2) % 2 == 1)
+    j = jsonlite::set_bool(j, "alt", (a.cl_mods / 4) % 2 == 1)
+    j = jsonlite::set_bool(j, "meta", (a.cl_mods / 8) % 2 == 1)
+    return j
+end
+
+fn abs_i(v: int) -> int is
+    if v < 0 is return 0 - v end
+    return v
+end
+
+;; Liczy kolejne kliknięcia samodzielnie (okno 450 ms, tolerancja 8 px, ten sam przycisk) i bierze większą z wartości: własnej albo
+;; zgłoszonej przez SDL. Dzięki temu dwuklik działa także tam, gdzie SDL nie zlicza `clicks` (część backendów Wayland/XWayland),
+;; a trzeci klik zawsze zostaje trzecim.
+fn track_click(a0: App, ev: window::InputEvent) -> App is
+    let mut a: App = a0
+    let now: int = ffi_shim::silver_ticks()
+    let mut n: int = 1
+    if a.cl_n > 0 && ev.code == a.cl_btn && now - a.cl_t <= 450 && abs_i(ev.x - a.cl_x) <= 8 && abs_i(ev.y - a.cl_y) <= 8 is
+        n = a.cl_n + 1
+    end
+    if ev.clicks > n is n = ev.clicks end
+    a.cl_n = n
+    a.cl_t = now
+    a.cl_x = ev.x
+    a.cl_y = ev.y
+    a.cl_btn = ev.code
+    a.cl_mods = ev.mods
+    return a
+end
+
 fn do_click(a0: App, hit: int, x: int, y: int) -> App is
     let mut a: App = a0
     if hit < 0 || hit >= array_len(a.dom.nodes) is return a end
-    let mut pos: string = jsonlite::set_int(jsonlite::object(), "x", x)
-    pos = jsonlite::set_int(pos, "y", y)
+    let pos: string = mouse_json(a, x, y)
     let click_prevented: bool = dom_event_prevented(a, "click", hit, pos)
     a = fire_hook(a, "click", jsonlite::set_int(pos, "node", hit))
     if click_prevented is return a end
@@ -2874,8 +2926,12 @@ fn node_or_neg(a: App, id: int) -> int is
     return id
 end
 
-fn on_mouse_down(a0: App, ev: window::InputEvent) -> App is
-    let mut a: App = a0
+fn on_mouse_down(a0: App, ev0: window::InputEvent) -> App is
+    let act_before: int = a0.active_node
+    let foc_before: int = a0.focused_node
+    let mut a: App = track_click(a0, ev0)
+    let mut ev: window::InputEvent = ev0
+    ev.clicks = a.cl_n
     a.mouse_x = ev.x
     a.mouse_y = ev.y
     let hit: int = node_or_neg(a, paint::hit_test_at(a.boxes, ev.x, ev.y, a.scroll_y))
@@ -2923,10 +2979,10 @@ fn on_mouse_down(a0: App, ev: window::InputEvent) -> App is
     ;; 0.5.2: najpierw `mousedown` do JS, zaznaczanie tekstu tylko gdy handler nie wywołał preventDefault(). Dawniej zaznaczanie startowało zawsze
     ;; i jako pierwsze, więc przeciąganie okna za belkę tytułową (handler robi preventDefault) kończyło się zaznaczaniem tekstu w całym oknie,
     ;; a ruchy myszy nie dochodziły do handlera przeciągania.
-    let md_args: string = jsonlite::set_int(jsonlite::set_int(jsonlite::object(), "x", ev.x), "y", ev.y)
+    let md_args: string = mouse_json(a, ev.x, ev.y)
     let md_prevented: bool = dom_event_prevented(a, "mousedown", hit, md_args)
     if ev.code == 1 && !md_prevented is a = sel_mouse_down(a, ev, hit) end
-    if a.state_css is a.dirty_layout = true end
+    if state_dirty(a, a.hovered_node, act_before, foc_before) is a.dirty_layout = true end
     a.dirty_paint = true
     return a
 end
@@ -3019,6 +3075,8 @@ fn find_focusable_ancestor(a: App, start: int) -> int is
 end
 
 fn on_mouse_up(a0: App, ev: window::InputEvent) -> App is
+    let act_before: int = a0.active_node
+    let foc_before: int = a0.focused_node
     let mut a: App = a0
     a.mouse_x = ev.x
     a.mouse_y = ev.y
@@ -3034,7 +3092,9 @@ fn on_mouse_up(a0: App, ev: window::InputEvent) -> App is
     let hit: int = node_or_neg(a, paint::hit_test_at(a.boxes, ev.x, ev.y, a.scroll_y))
     let started: int = a.active_node
     a.active_node = -1
-    dom_event(a, "mouseup", hit, "")
+    let up_args: string = mouse_json(a, ev.x, ev.y)
+    let up_clicks: int = if a.cl_n > 0 then a.cl_n else ev.clicks
+    dom_event(a, "mouseup", hit, up_args)
     if ev.code == 1 && hit >= 0 && started >= 0 is
         ;; kliknięcie = puszczenie nad tym samym „obszarem klikalnym” co wciśnięcie
         let h_click: int = paint::find_handler_node(a.dom, hit, "click")
@@ -3044,12 +3104,12 @@ fn on_mouse_up(a0: App, ev: window::InputEvent) -> App is
         if same_area && !text_field_press is
             a = do_click(a, hit, ev.x, ev.y)
         elsif same_area is
-            dom_event(a, "click", hit, "")
+            dom_event(a, "click", hit, up_args)
         end
-        if ev.clicks == 2 is dom_event(a, "dblclick", hit, "") end
+        if up_clicks == 2 is dom_event(a, "dblclick", hit, up_args) end
     end
-    if ev.code == 3 is dom_event(a, "contextmenu", hit, "") end
-    if a.state_css is a.dirty_layout = true end
+    if ev.code == 3 is dom_event(a, "contextmenu", hit, up_args) end
+    if state_dirty(a, a.hovered_node, act_before, foc_before) is a.dirty_layout = true end
     a.dirty_paint = true
     return a
 end
@@ -3097,7 +3157,7 @@ fn on_mouse_move(a0: App, ev: window::InputEvent) -> App is
                 if hn != prev_hn is a = invoke_html(a, a.dom.nodes[hn].on_hover, event_args(a, hn, "", "")) end
             end
         end
-        if a.state_css is a.dirty_layout = true end
+        if state_dirty(a, old, a.active_node, a.focused_node) is a.dirty_layout = true end
         a.dirty_paint = true
     end
     let mut want: string = paint::cursor_at(a.boxes, ev.x, ev.y, a.scroll_y)
@@ -3115,6 +3175,31 @@ fn on_mouse_move(a0: App, ev: window::InputEvent) -> App is
         dom_event(a, "mousemove", if hit >= 0 then hit else 0, mm)
     end
     return a
+end
+
+;; 0.5.4: czy overflow-y korzenia (html; gdy visible — body) jest hidden/clip, czyli przewijanie strony jest wyłączone.
+fn viewport_overflow_hidden(a: App) -> bool is
+    let mut html_id: int = -1
+    let mut body_id: int = -1
+    let mut i: int = 0
+    while i < array_len(a.dom.nodes) && i < 64 && body_id < 0 is
+        let tag: string = a.dom.nodes[i].tag
+        if tag == "html" && html_id < 0 is html_id = i end
+        if tag == "body" is body_id = i end
+        i += 1
+    end
+    let mut html_oy: string = "visible"
+    let mut body_oy: string = "visible"
+    i = 0
+    while i < array_len(a.boxes) is
+        if a.boxes[i].kind == "box" is
+            if a.boxes[i].node_id == html_id && html_id >= 0 is html_oy = a.boxes[i].st.overflow_y end
+            if a.boxes[i].node_id == body_id && body_id >= 0 is body_oy = a.boxes[i].st.overflow_y end
+        end
+        i += 1
+    end
+    let oy: string = if html_oy != "visible" then html_oy else body_oy
+    return oy == "hidden" || oy == "clip"
 end
 
 fn max_page_scroll(a: App) -> int is
@@ -3223,8 +3308,13 @@ fn on_scroll(a0: App, ev: window::InputEvent) -> App is
         return a
     end
     if ev.mods % 2 == 1 && dy == 0 is return a end
-    let cont: int = paint::scroll_container_at(a.boxes, a.dom, ev.x, ev.code, a.scroll_y)
-    if cont >= 0 is
+    ;; 0.5.4: łańcuchowanie przewijania — gdy najgłębszy kontener jest na końcu, kółko przechodzi do następnego zewnętrznego (a nie od razu
+    ;; do całej strony). Dotąd siatka tapet (`max-h overflow-y-auto`) na końcu przewijała całą powłokę z pominięciem panelu Ustawień.
+    let conts: [int] = paint::scroll_containers_at(a.boxes, a.dom, ev.x, ev.code, a.scroll_y)
+    let mut ci: int = 0
+    while ci < array_len(conts) is
+        let cont: int = conts[ci]
+        ci += 1
         let cur: int = get_pair(a.elem_scroll, cont)
         let mx: int = paint::max_scroll_of(a.boxes, cont)
         let target: int = cur + dy
@@ -3237,7 +3327,7 @@ fn on_scroll(a0: App, ev: window::InputEvent) -> App is
             dom_event(a, "scroll", cont, jsonlite::set_int(jsonlite::object(), "y", clamped))
             return a
         end
-        ;; 0.4: overscroll-behavior: contain|none — nie przekazuj przewijania do strony
+        ;; 0.4: overscroll-behavior: contain|none — nie przekazuj przewijania dalej
         if layout::overscroll_of_node(a.boxes, cont) is return a end
     end
     ;; 0.4: scroll-snap-type na korzeniu (przyciąganie strony)
@@ -3293,7 +3383,10 @@ fn on_key_down(a0: App, ev: window::InputEvent) -> App is
     end
     if node >= 0 && (code == 13 || code == 32 || code == 1073741912) is
         let n: dom::DomNode = a.dom.nodes[node]
-        if n.tag != "select" || code != 32 is return do_click(a, node, a.mouse_x, a.mouse_y) end
+        if n.tag != "select" || code != 32 is
+            a.cl_n = 0      ;; aktywacja z klawiatury (Enter/spacja): detail 0
+            return do_click(a, node, a.mouse_x, a.mouse_y)
+        end
         return cycle_select(a, node, 1)
     end
     if node >= 0 && a.dom.nodes[node].tag == "select" && (code == 1073741905 || code == 1073741903) is return cycle_select(a, node, 1) end
@@ -3555,6 +3648,114 @@ fn prune_anims(a0: App, now: int) -> App is
     return a
 end
 
+;; ── 0.5.3: pominięcie zbędnych relayoutów przy zmianie :hover/:active/:focus ──
+fn chain_of(d: dom::Dom, id0: int) -> [int] is
+    let mut out: [int] = []
+    let mut id: int = id0
+    let mut guard: int = 0
+    while id >= 0 && id < array_len(d.nodes) && guard < 10000 is
+        out = array_push(out, id)
+        id = d.nodes[id].parent
+        guard += 1
+    end
+    return out
+end
+
+;; węzły z różnicy symetrycznej łańcuchów przodków (te, których :hover/:focus-within się zmienił)
+fn chain_diff(d: dom::Dom, o: int, n: int) -> [int] is
+    let mut out: [int] = []
+    if o == n is return out end
+    let co: [int] = chain_of(d, o)
+    let cn: [int] = chain_of(d, n)
+    let mut i: int = array_len(co) - 1
+    let mut j: int = array_len(cn) - 1
+    while i >= 0 && j >= 0 && co[i] == cn[j] is
+        i -= 1
+        j -= 1
+    end
+    let mut k: int = 0
+    while k <= i is
+        out = array_push(out, co[k])
+        k += 1
+    end
+    k = 0
+    while k <= j is
+        out = array_push(out, cn[k])
+        k += 1
+    end
+    return out
+end
+
+fn subtree_into(d: dom::Dom, root: int, acc0: [int]) -> [int] is
+    let mut acc: [int] = acc0
+    let mut stack: [int] = [root]
+    while array_len(stack) > 0 is
+        let id: int = stack[array_len(stack) - 1]
+        let mut ns: [int] = []
+        let mut k: int = 0
+        while k < array_len(stack) - 1 is
+            ns = array_push(ns, stack[k])
+            k += 1
+        end
+        stack = ns
+        if id < 0 || id >= array_len(d.nodes) is continue end
+        acc = array_push(acc, id)
+        let ch: [int] = d.nodes[id].children
+        let mut c: int = 0
+        while c < array_len(ch) is
+            stack = array_push(stack, ch[c])
+            c += 1
+        end
+        if array_len(acc) > 700 is return acc end
+    end
+    return acc
+end
+
+;; Czy zmiana stanu (hover/active/fokus: wartości PRZED zmianą w argumentach, bieżące w `a`) wymaga nowego układu.
+;; Prawda = tak (lub nie umiemy ocenić). Fałsz = żadna reguła nie zmienia dopasowania, wystarczy przemalowanie.
+fn state_dirty(a: App, hov0: int, act0: int, foc0: int) -> bool is
+    if !a.state_css is return false end
+    if a.st_mode >= 2 || array_len(a.st_rules) == 0 is return a.st_mode >= 2 end
+    if env::get("SILVER_STATE_RELAYOUT") == "1" is return true end
+    let d: dom::Dom = a.dom
+    let mut diff: [int] = chain_diff(d, hov0, a.hovered_node)
+    let da: [int] = chain_diff(d, act0, a.active_node)
+    let df: [int] = chain_diff(d, foc0, a.focused_node)
+    let mut k: int = 0
+    while k < array_len(da) is
+        diff = array_push(diff, da[k])
+        k += 1
+    end
+    k = 0
+    while k < array_len(df) is
+        diff = array_push(diff, df[k])
+        k += 1
+    end
+    if array_len(diff) == 0 is return false end
+    let mut cand: [int] = []
+    k = 0
+    while k < array_len(diff) is
+        if a.st_mode == 1 is
+            cand = subtree_into(d, diff[k], cand)
+            if array_len(cand) > 700 is return true end
+        else is
+            cand = array_push(cand, diff[k])
+        end
+        k += 1
+    end
+    let ix1: css::InteractionState = interaction_state(a)
+    let mut ix0: css::InteractionState = css::copy_interaction(ix1)
+    ix0.hovered_id = hov0
+    ix0.active_id = act0
+    ix0.focused_node = foc0
+    k = 0
+    while k < array_len(cand) is
+        if css::node_state_differs(a.sheet, d, a.st_rules, cand[k], ix0, ix1) is return true end
+        k += 1
+    end
+    return false
+end
+
 fn interaction_state(a: App) -> css::InteractionState is
     let mut ix: css::InteractionState = css::interaction(a.hovered_node, a.focused_node, a.active_node)
     ix.viewport_w = a.viewport_w
@@ -3649,14 +3850,16 @@ pub fn relayout(a0: App, now: int) -> App is
     a.viewport_h = window::ffi_height(a.win)
     let ix_now: css::InteractionState = interaction_state(a)
     let mut act: anim::AnimCtx = anim::no_anim()
+    let mut motion_ran: bool = false
     ;; 0.5.2: wynik relayoutu (style, pudełka) trafia do areny, jeśli w App nie ma stanu animacji, który mógłby wskazywać na starsze generacje
     let mut ar: int = 0
     if arena_enabled() && motion_state_empty(a) is ar = ffi_shim::silver_arena_begin(8388608) end
     if a.has_motion || dom_has_motion(a) is
         let raw: [style::ComputedStyle] = layout::compute_styles(a.dom, a.sheet, ix_now)
         rssm("compute_styles(motion)")
-        a = update_motion(a, raw, now)
+        a = update_motion(a, raw, now)      ;; ustawia a.prev_st = raw
         act = motion_ctx(a, now)
+        motion_ran = true
         rssm("update_motion")
     elsif array_len(a.prev_st) > 0 || a.anim_busy is
         a.prev_st = []
@@ -3675,13 +3878,22 @@ pub fn relayout(a0: App, now: int) -> App is
     end
     ;; 0.4: pinch-zoom — układ liczony w zmniejszonym oknie, potem pudełka skalowane (hit-test i przewijanie zostają spójne)
     let zp: int = if a.zoom_pct < 25 then 100 else a.zoom_pct
-    let res: layout::LayoutResult = layout::layout_full_a(a.dom, a.sheet, a.viewport_w * 100 / zp, a.viewport_h * 100 / zp, a.win.handle,
-                                                          ix_now, a.elem_scroll, act)
+    ;; 0.5.4: style z przebiegu „motion” (a.prev_st) służą też układowi, jeśli nic się nie animuje — bez drugiego pełnego compute_styles
+    let pre_st: [style::ComputedStyle] = if motion_ran && zp == 100 then a.prev_st else []
+    let res: layout::LayoutResult = layout::layout_full_pre(a.dom, a.sheet, a.viewport_w * 100 / zp, a.viewport_h * 100 / zp, a.win.handle,
+                                                            ix_now, a.elem_scroll, act, pre_st)
     rssm("layout_full_a")
     let rboxes: [layout::LayoutBox] = if zp == 100 then res.boxes else layout::scale_all(res.boxes, zp)
     let anchor_dy: int = layout::scroll_anchor_delta(a.boxes, rboxes, a.scroll_y, a.viewport_h)
     a.boxes = rboxes
     a.doc_h = res.height * zp / 100
+    ;; 0.5.4: `overflow:hidden` na <html>/<body> przenosi się na viewport (jak w przeglądarce) — strona nie przewija się kółkiem ani
+    ;; klawiaturą, a przewinięcie, które już jest ustawione, wraca do 0. Dotąd Silver to ignorował i przy dokumencie wyższym od okna
+    ;; kółko przesuwało całą powłokę.
+    if viewport_overflow_hidden(a) is
+        if a.doc_h > a.viewport_h is a.doc_h = a.viewport_h end
+        if a.scroll_y != 0 is a.scroll_y = 0 end
+    end
     if ar != 0 is ffi_shim::silver_arena_end() end
     if anchor_dy != 0 is a.scroll_y = a.scroll_y + anchor_dy end
     if debug_on() is
@@ -3721,8 +3933,9 @@ fn render_frame(a0: App, now: int) -> App is
     a.caret_phase = phase
     let boxes: [layout::LayoutBox] = animated_boxes(a, now)
     paint::render(a.win.handle, boxes, a.dom, rs, page_background(a))
-    window::present(a.win)
-    a.dirty_paint = false
+    ;; 0.5.3: gdy kompozytor jeszcze nie zwolnił żadnego bufora wl_shm, klatka nie została pokazana — zostaje do powtórzenia
+    let shown: bool = window::present(a.win)
+    a.dirty_paint = !shown
     return prune_anims(a, now)
 end
 
@@ -4107,6 +4320,29 @@ fn sync_drag_regions(a0: App) -> App is
         a.drag_spec = spec
         ffi_shim::silver_set_drag_regions(a.win.handle, spec, a.resize_border)
     end
+    return auto_maximize(a)
+end
+
+;; 0.5.3: powłoka pulpitu (okno bez ramki, bez uchwytu zmiany rozmiaru i bez obszarów `app-region: drag`) nie ma jak zostać przesunięta
+;; ani powiększona, a startowała jako zwykłe okno 1280x800 — bez reguły kompozytora (labwc `windowRule`) nie zakrywała ekranu.
+;; Po pierwszym ukończonym układzie takie okno jest raz maksymalizowane (xdg_toplevel.set_maximized — kompozytor zostawia je w trybie
+;; okna, więc inne aplikacje nadal mogą być nad nim). Zmienne środowiskowe:
+;;   SILVER_FULLSCREEN=1  pełny ekran (SDL_WINDOW_FULLSCREEN_DESKTOP) dla każdego okna zaraz po pierwszym układzie
+;;   SILVER_MAXIMIZE=1    maksymalizacja każdego okna po pierwszym układzie
+;;   SILVER_AUTOMAX=0     wyłącza samoczynną maksymalizację okien bez ramki
+fn auto_maximize(a0: App) -> App is
+    let mut a: App = a0
+    if a.auto_max || array_len(a.boxes) == 0 || !a.win.open is return a end
+    let fs: bool = env::get("SILVER_FULLSCREEN") == "1"
+    let mx: bool = env::get("SILVER_MAXIMIZE") == "1"
+    let shell: bool = a.frameless && a.resize_border == 0 && a.drag_spec == "" && env::get("SILVER_AUTOMAX") != "0"
+    if !fs && !mx && !shell is return a end
+    a.auto_max = true
+    if fs is
+        window::set_fullscreen(a.win, true)
+    else is
+        window::maximize(a.win)
+    end
     return a
 end
 
@@ -4115,6 +4351,7 @@ end
 pub fn set_frameless(app: App, border: int) -> App is
     let mut a: App = app
     window::set_decorations(a.win, false)
+    a.frameless = true
     a.resize_border = border
     a.drag_spec = "@@force@@"
     return sync_drag_regions(a)
