@@ -2003,6 +2003,17 @@ fn expand_logical(decls: [css::CssDecl], rtl: bool) -> [css::CssDecl] is
         let d: css::CssDecl = decls[i]
         i += 1
         let p: string = d.prop
+        ;; 0.5.4: szybkie wyjście. Zmienne `--*` i właściwości bez „inline”/„block”/„-start”/„-end”/„scroll-” nie są logiczne i przechodzą bez
+        ;; zmian — dawniej każda deklaracja (Tailwind: ok. 30 zmiennych --tw-* NA KAŻDYM elemencie) była tokenizowana, a potem porównywana z ~60
+        ;; sklejonymi łańcuchami; to był jeden z najgorętszych punktów rozwiązywania stylów.
+        if string_len(p) > 1 && byte_at(p, 0) == 45 && byte_at(p, 1) == 45 is
+            out = array_push(out, d)
+            continue
+        end
+        if string_find(p, "inline") < 0 && string_find(p, "block") < 0 && string_find(p, "-start") < 0 && string_find(p, "-end") < 0 && string_find(p, "scroll-") < 0 is
+            out = array_push(out, d)
+            continue
+        end
         let toks: [string] = cssval::split_top(d.val)
         let a: string = if array_len(toks) >= 1 then toks[0] else d.val
         let b: string = if array_len(toks) >= 2 then toks[1] else a
