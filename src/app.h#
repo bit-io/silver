@@ -1,3 +1,5 @@
+using: 2027
+
 mod window
 mod ffi_shim
 mod ffi_dialogs
@@ -6,14 +8,15 @@ mod ui
 mod js
 mod edit
 mod engine
-use "std -> fs"    from "fs"
-use "std -> log"   from "log"
-use "std -> env"   from "env"
-use "std -> env" from "env"
-use "std -> conv" from "conv"
-use "std -> time"  from "time"
-use "std -> http"  from "http"
-use "std -> process" from "process"
+get [std::fs] from [*]
+get [std::recover] from [*]
+get [std::log] from [*]
+get [std::env] from [*]
+get [std::env] from [*]
+get [std::conv] from [*]
+get [std::time] from [*]
+get [std::http] from [*]
+get [std::process] from [*]
 
 pub struct Anim is
     pub node:     int
@@ -1281,7 +1284,24 @@ fn fire_hook(app: App, name: string, payload: string) -> App is
     ;; Pole typu fn(...) trzeba najpierw wyciągnąć do zmiennej: `app.on_event(...)`
     ;; backend C++ czyta jako wywołanie metody (hs_m_on_event) i nie kompiluje.
     let hook: fn(App, string, string) -> App = app.on_event
-    return hook(app, name, payload)
+    ;; panika w hooku nie zamyka okna; zostaje stan aplikacji sprzed wywołania
+    let mut next: App = app
+    let failed: err = recover::run(|| is next = hook(app, name, payload) end)
+    if failed != "" is
+        report_hook_panic("on_event(" + name + ")", failed)
+        return app
+    end
+    return next
+end
+
+;; on_tick działa co ~100 ms: ten sam błąd zgłaszamy raz, nie przy każdym ticku.
+static mut last_hook_panic: string = ""
+
+fn report_hook_panic(where_: string, failed: string) is
+    let line: string = "[silver] " + where_ + " przerwany: " + failed
+    if line == last_hook_panic is return end
+    last_hook_panic = line
+    ewrite(line)
 end
 
 ;; ---------- fokus / pola (deklaracje wyprzedzające są niepotrzebne w H#) ----------
@@ -1803,7 +1823,7 @@ fn shift_subtree(a0: App, root: int, dx: int, dy: int) -> FastRes is
         let b: layout::LayoutBox = a.boxes[i]
         if b.node_id == root is
             if b.xf_id != 0 || b.m3d != "" is
-                if time_on() is println("[FAST] why: korzeń ma transformację xf=" + to_string(b.xf_id)) end
+                if time_on() is writeln("[FAST] why: korzeń ma transformację xf=" + to_string(b.xf_id)) end
                 return FastRes { app: a0, done: false }
             end
             if b.kind == "box" && (b.st.position == "absolute" || b.st.position == "fixed" || b.st.position == "relative") is root_ok = true end
@@ -1811,20 +1831,20 @@ fn shift_subtree(a0: App, root: int, dx: int, dy: int) -> FastRes is
         elsif b.node_id >= 0 && b.node_id < nn is
             if in_subtree(a.dom, b.node_id, root) is
                 if b.sticky || b.xf_id != 0 || b.m3d != "" is
-                    if time_on() is println("[FAST] why: potomek node=" + to_string(b.node_id) + " kind=" + b.kind + " sticky=" + to_string(b.sticky) + " xf=" + to_string(b.xf_id) + " m3d=" + b.m3d) end
+                    if time_on() is writeln("[FAST] why: potomek node=" + to_string(b.node_id) + " kind=" + b.kind + " sticky=" + to_string(b.sticky) + " xf=" + to_string(b.xf_id) + " m3d=" + b.m3d) end
                     return FastRes { app: a0, done: false }
                 end
                 ;; position:fixed w oknie (np. niewidoczna nakładka) stoi względem okna przeglądarki — nie przesuwa się razem z rodzicem
                 if !b.fixed is idx = array_push(idx, i) end
             end
         else is
-            if time_on() is println("[FAST] why: pudełko bez węzła node=" + to_string(b.node_id) + " kind=" + b.kind) end
+            if time_on() is writeln("[FAST] why: pudełko bez węzła node=" + to_string(b.node_id) + " kind=" + b.kind) end
             return FastRes { app: a0, done: false }
         end
         i += 1
     end
     if !root_ok || array_len(idx) == 0 is
-        if time_on() is println("[FAST] why: root_ok=" + to_string(root_ok) + " pudełek=" + to_string(array_len(idx)) + " root=" + to_string(root)) end
+        if time_on() is writeln("[FAST] why: root_ok=" + to_string(root_ok) + " pudełek=" + to_string(array_len(idx)) + " root=" + to_string(root)) end
         return FastRes { app: a0, done: false }
     end
     let mut k: int = 0
@@ -1846,7 +1866,7 @@ end
 fn fast_style_try(a0: App, ops: [string]) -> FastRes is
     let fail: FastRes = FastRes { app: a0, done: false }
     if array_len(ops) == 0 || array_len(ops) > 4 || array_len(a0.boxes) == 0 || a0.dirty_layout is
-        if time_on() && array_len(ops) > 0 && array_len(ops) <= 4 is println("[FAST] skip: dirty_layout=" + to_string(a0.dirty_layout) + " boxes=" + to_string(array_len(a0.boxes)) + " ops=" + to_string(array_len(ops))) end
+        if time_on() && array_len(ops) > 0 && array_len(ops) <= 4 is writeln("[FAST] skip: dirty_layout=" + to_string(a0.dirty_layout) + " boxes=" + to_string(array_len(a0.boxes)) + " ops=" + to_string(array_len(ops))) end
         return fail
     end
     let mut node: int = -1
@@ -1855,7 +1875,7 @@ fn fast_style_try(a0: App, ops: [string]) -> FastRes is
     while i < array_len(ops) is
         let op: string = ops[i]
         if jsonlite::get_str(op, "o") != "attr" || jsonlite::get_str(op, "k") != "style" is
-            if time_on() is println("[FAST] skip: op=" + jsonlite::get_str(op, "o") + " k=" + jsonlite::get_str(op, "k")) end
+            if time_on() is writeln("[FAST] skip: op=" + jsonlite::get_str(op, "o") + " k=" + jsonlite::get_str(op, "k")) end
             return fail
         end
         let rawn: int = jsonlite::get_int(op, "n")
@@ -1868,7 +1888,7 @@ fn fast_style_try(a0: App, ops: [string]) -> FastRes is
     let od: [string] = style_decls(a0.dom.nodes[node].attr_style)
     let nd: [string] = style_decls(newv)
     if decls_rest(od) != decls_rest(nd) is
-        if time_on() is println("[FAST] skip: inne deklaracje: " + decls_rest(od) + " => " + decls_rest(nd)) end
+        if time_on() is writeln("[FAST] skip: inne deklaracje: " + decls_rest(od) + " => " + decls_rest(nd)) end
         return fail
     end
     let none: int = 0 - 2147483648
@@ -1877,7 +1897,7 @@ fn fast_style_try(a0: App, ops: [string]) -> FastRes is
     let ln: int = px_of(decls_get(nd, "left"))
     let tn: int = px_of(decls_get(nd, "top"))
     if lo == none || to == none || ln == none || tn == none is
-        if time_on() is println("[FAST] skip: left/top nie w px: " + decls_get(od, "left") + "," + decls_get(od, "top") + " => " + decls_get(nd, "left") + "," + decls_get(nd, "top")) end
+        if time_on() is writeln("[FAST] skip: left/top nie w px: " + decls_get(od, "left") + "," + decls_get(od, "top") + " => " + decls_get(nd, "left") + "," + decls_get(nd, "top")) end
         return fail
     end
     let zp: int = if a0.zoom_pct < 25 then 100 else a0.zoom_pct
@@ -1887,7 +1907,7 @@ fn fast_style_try(a0: App, ops: [string]) -> FastRes is
     if dx != 0 || dy != 0 is
         let sr: FastRes = shift_subtree(a0, node, dx, dy)
         if !sr.done is
-            if time_on() is println("[FAST] skip: shift_subtree odmówił (fixed/sticky/xf/pudełko bez węzła/korzeń w przepływie)") end
+            if time_on() is writeln("[FAST] skip: shift_subtree odmówił (fixed/sticky/xf/pudełko bez węzła/korzeń w przepływie)") end
             return fail
         end
         a = sr.app
@@ -1896,7 +1916,7 @@ fn fast_style_try(a0: App, ops: [string]) -> FastRes is
         a.fast_t = ffi_shim::silver_ticks()
     end
     a.dom = dom::set_attr(a.dom, node, "style", newv)
-    if time_on() is println("[FAST] move node=" + to_string(node) + " dx=" + to_string(dx) + " dy=" + to_string(dy)) end
+    if time_on() is writeln("[FAST] move node=" + to_string(node) + " dx=" + to_string(dx) + " dy=" + to_string(dy)) end
     return FastRes { app: a, done: true }
 end
 
@@ -1910,7 +1930,7 @@ fn apply_dom_ops(a0: App, ops_raw: string) -> DomOpsRes is
             kinds = kinds + jsonlite::get_str(ops[oi], "o") + ":" + jsonlite::get_str(ops[oi], "k") + "@" + to_string(jsonlite::get_int(ops[oi], "n")) + " "
             oi += 1
         end
-        println("[OPS] " + to_string(array_len(ops)) + " " + kinds)
+        writeln("[OPS] " + to_string(array_len(ops)) + " " + kinds)
     end
     let fr: FastRes = fast_style_try(a, ops)
     if fr.done is return DomOpsRes { app: fr.app, remap: "", subtrees: [] } end
@@ -2542,7 +2562,7 @@ fn pump_js(a0: App) -> App is
             let cut0: int = string_find(raw, "\u0001")
             if cut0 >= 0 is
                 let cut1: int = string_find(string_slice(raw, cut0 + 1, string_len(raw)), "\u0001")
-                println("[TIME] start " + string_slice(raw, cut0 + 1, cut0 + 1 + cut1) + " @" + to_string(t_inv))
+                writeln("[TIME] start " + string_slice(raw, cut0 + 1, cut0 + 1 + cut1) + " @" + to_string(t_inv))
             end
         end
         a = handle_js_invoke(a, raw)
@@ -2551,7 +2571,7 @@ fn pump_js(a0: App) -> App is
             if dt >= 15 is
                 let cut: int = string_find(raw, "\u0001")
                 let cut2: int = if cut < 0 then 0 else string_find(string_slice(raw, cut + 1, string_len(raw)), "\u0001")
-                println("[TIME] invoke " + (if cut < 0 then "?" else string_slice(raw, cut + 1, cut + 1 + cut2)) + " " + to_string(dt) + " ms")
+                writeln("[TIME] invoke " + (if cut < 0 then "?" else string_slice(raw, cut + 1, cut + 1 + cut2)) + " " + to_string(dt) + " ms")
             end
         end
         js::js_tick(a.js_handle)
@@ -3798,10 +3818,10 @@ fn page_background(a: App) -> style::Color is
 end
 
 fn rssm(tag: string) is
-    if time_on() is println("[STAGE] " + tag + " " + to_string(ffi_shim::silver_ticks())) end
+    if time_on() is writeln("[STAGE] " + tag + " " + to_string(ffi_shim::silver_ticks())) end
     if env::get("SILVER_RSS") == "" is return end
     let t: string = process::run("grep VmRSS /proc/$PPID/status")
-    println("[RSS] " + tag + " " + string_trim(string_replace(t, "VmRSS:", "")))
+    writeln("[RSS] " + tag + " " + string_trim(string_replace(t, "VmRSS:", "")))
 end
 
 fn arena_enabled() -> bool is return env::get("SILVER_ARENA") != "0" end
@@ -3828,7 +3848,7 @@ fn arena_collect(a0: App, ar: int) -> App is
                 kept = array_push(kept, live[i])
             else
                 let freed: int = ffi_shim::silver_arena_release(live[i])
-                if freed < 0 is write("silver: arena release failed") end
+                if freed < 0 is writeln("silver: arena release failed") end
             end
             i += 1
         end
@@ -3836,7 +3856,7 @@ fn arena_collect(a0: App, ar: int) -> App is
     end
     a.ar_live = live
     if time_on() is
-        println("[ARENA] begin=" + to_string(ar) + " live=" + to_string(array_len(live)) + " kf=" + to_string(array_len(a.kf_nodes)) + " tr=" + to_string(array_len(a.tr_ids)) +
+        writeln("[ARENA] begin=" + to_string(ar) + " live=" + to_string(array_len(live)) + " kf=" + to_string(array_len(a.kf_nodes)) + " tr=" + to_string(array_len(a.tr_ids)) +
                 " trg=" + to_string(array_len(a.trg)) + " anims=" + to_string(array_len(a.anims)))
     end
     return a
@@ -4122,7 +4142,13 @@ fn run_tick(a0: App, now: int) -> App is
     if now - a.last_tick < a.tick_ms is return a end
     a.last_tick = now
     let hook: fn(App) -> App = a.on_tick
-    return hook(a)
+    let mut next: App = a
+    let failed: err = recover::run(|| is next = hook(a) end)
+    if failed != "" is
+        report_hook_panic("on_tick", failed)
+        return a
+    end
+    return next
 end
 
 ;; Ile ms można maksymalnie czekać na zdarzenie.
@@ -4201,7 +4227,7 @@ pub fn step(a0: App, wait_ms: int) -> App is
         a = relayout(a, now)
         if time_on() is
             let dt: int = ffi_shim::silver_ticks() - t_rl
-            if dt >= 30 is println("[TIME] relayout " + to_string(dt) + " ms, węzłów=" + to_string(array_len(a.dom.nodes))) end
+            if dt >= 30 is writeln("[TIME] relayout " + to_string(dt) + " ms, węzłów=" + to_string(array_len(a.dom.nodes))) end
         end
     end
     let blink_changed: bool = a.focused_node >= 0 && a.has_focus && (((now - a.caret_t0) / 530) % 2 == 0) != a.caret_phase
