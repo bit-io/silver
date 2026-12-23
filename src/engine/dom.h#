@@ -1,3 +1,5 @@
+using: 2027
+
 pub struct DomNode is
     pub id:         int
     pub parent:     int          ;; -1 dla roota i węzłów odłączonych
@@ -246,17 +248,34 @@ pub fn new_node(dom: Dom, parent: int, tag: string) -> Dom is
     return d
 end
 
+;; Pozycja początku wpisu "\u0002nazwa\u0001" w `attrs` albo -1. Bez alokacji: poprzednio każde sprawdzenie atrybutu sklejało dwa nowe stringi
+;; (runtime H# ich nie zwalnia), a robi to każdy selektor typu `:not([hidden])` dla każdego węzła przy każdym relayoucie.
+fn attrs_find(attrs: string, name: string) -> int is
+    let n: int = string_len(attrs)
+    if n == 0 is return -1 end
+    let m: int = string_len(name)
+    let mut i: int = 0
+    while i + m + 1 < n is
+        if byte_at(attrs, i) == 2 is
+            let mut k: int = 0
+            while k < m && byte_at(attrs, i + 1 + k) == byte_at(name, k) is k += 1 end
+            if k == m && byte_at(attrs, i + 1 + m) == 1 is return i end
+        end
+        i += 1
+    end
+    return -1
+end
+
 fn attrs_get(attrs: string, name: string) -> string is
-    let key: string = "\u0002" + name + "\u0001"
-    let idx: int = string_find(attrs, key)
+    let idx: int = attrs_find(attrs, name)
     if idx < 0 is return "" end
-    let start: int = idx + string_len(key)
+    let start: int = idx + string_len(name) + 2
     let end_idx: int = find_from(attrs, "\u0002", start)
     return string_slice(attrs, start, if end_idx < 0 then string_len(attrs) else end_idx)
 end
 
 fn attrs_has(attrs: string, name: string) -> bool is
-    return string_find(attrs, "\u0002" + name + "\u0001") >= 0
+    return attrs_find(attrs, name) >= 0
 end
 
 fn attrs_set(attrs: string, name: string, val: string) -> string is
@@ -316,6 +335,11 @@ pub fn get_attr(node: DomNode, name: string) -> string is
 end
 
 pub fn has_attr(node: DomNode, name: string) -> bool is
+    ;; szybka ścieżka: nazwy spoza pól wbudowanych (np. hidden) nie przechodzą 13 porównań stringów
+    let c0: int = byte_at(name, 0)
+    if c0 != 105 && c0 != 99 && c0 != 100 && c0 != 114 && c0 != 118 && c0 != 104 && c0 != 115 && c0 != 116 && c0 != 110 && c0 != 112 is
+        return attrs_has(node.attrs, name)
+    end
     if name == "id" is return node.attr_id != "" end
     if name == "class" is return node.attr_class != "" end
     if name == "disabled" is return node.disabled end
