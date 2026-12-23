@@ -1,7 +1,9 @@
+using: 2027
+
 mod props_data
 mod cssval
 mod dom
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 ;; ---------- tokeny ----------
 fn is_digit(c: string) -> bool is
