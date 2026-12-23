@@ -1,5 +1,7 @@
+using: 2027
+
 mod ffi_shim
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 pub struct Color is
     pub r: int
@@ -441,10 +443,12 @@ end
 fn calc_primary(s: string, pos: int, env: LenEnv) -> CalcRes is
     let mut p: int = cv_skip_ws(s, pos)
     if p >= string_len(s) is return CalcRes { v: cv_bad(), pos: p } end
-    if string_slice(s, p, p + 1) == "(" is
-        let inner: CalcRes = calc_sum(s, p + 1, env)
+    ;; zagnieżdżone `calc(` działa jak nawias (CSS: calc(calc(1px + 2px) * 2)); używa tego m.in. przepisywanie jednostek cqw/cqmin… na calc()
+    let nested: bool = p + 5 <= string_len(s) && byte_at(s, p) == 99 && byte_at(s, p + 1) == 97 && byte_at(s, p + 2) == 108 && byte_at(s, p + 3) == 99 && byte_at(s, p + 4) == 40
+    if nested || byte_at(s, p) == 40 is
+        let inner: CalcRes = calc_sum(s, if nested then p + 5 else p + 1, env)
         let mut q: int = cv_skip_ws(s, inner.pos)
-        if q < string_len(s) && string_slice(s, q, q + 1) == ")" is q += 1 end
+        if q < string_len(s) && byte_at(s, q) == 41 is q += 1 end
         return CalcRes { v: inner.v, pos: q }
     end
     let rest: string = string_slice(s, p, string_len(s))
