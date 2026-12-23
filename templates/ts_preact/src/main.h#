@@ -1,5 +1,7 @@
-use "bit -> silver" from "silver"
-use "std -> fs"      from "fs"
+using: 2027
+
+get [bit::silver]
+get [std::fs] from [*]
 
 ;; Backend w H#: komendy wołane z TypeScriptu przez silver.invoke().
 fn notes_path() -> string is
