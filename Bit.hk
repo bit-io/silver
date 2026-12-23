@@ -11,7 +11,7 @@
 
 [edition]
 -> edition   => 2027
--> toolchain => 1.0
+-> toolchain => 1.2
 
 [build]
 -> link => static
