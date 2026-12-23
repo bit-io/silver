@@ -1,3 +1,5 @@
+using: 2027
+
 mod dom
 mod css
 mod cssval
@@ -22,7 +24,7 @@ mod ipc
 mod ui
 mod window
 mod focus
-use "std -> test" from "test"
+get [std::test] from [*]
 
 ;; Testy sesji 1–2 (osobny plik: kompilator H# zużywa ~3 GB na jednym pliku z całością testów)
 
@@ -1484,4 +1486,56 @@ fn test_ua_sheet_does_not_override_page_css() is
     ;; arkusz strony jest później w kaskadzie — strona może pokazać zawartość <details> bez open
     let boxes: [layout::LayoutBox] = lay("<details><summary>S</summary><p>Tresc</p></details>", css::ua_sheet_text() + " details > p { display: block !important; }", 400)
     assert_true(has_text_box(boxes, "Tresc"))
+end
+
+
+;; ---------- 0.5.2: regresje dla poprawek wydajności i aliasowania ----------
+
+#[test]
+fn t052_nested_calc_is_evaluated() is
+    let boxes: [layout::LayoutBox] = lay("<div class=\"a\">x</div>", ".a { width: calc(calc(10px + 5px) * 2); height: 4px; }", 200)
+    assert_eq(find_box(boxes, 1, "box").w, 30)
+end
+
+#[test]
+fn t052_general_sibling_combinator_matches_only_later_siblings() is
+    let css_t: string = "div > * { display: block; height: 5px; } .a ~ .c { width: 33px; } .c ~ .a { width: 77px; }"
+    let boxes: [layout::LayoutBox] = lay("<div><i class=\"a\">1</i><b>2</b><u>3</u><p class=\"c\">4</p></div>", css_t, 200)
+    ;; węzły: 1 div, 2 i.a, 3 tekst, 4 b, 5 tekst, 6 u, 7 tekst, 8 p.c
+    assert_eq(find_box(boxes, 8, "box").w, 33)
+    assert(find_box(boxes, 2, "box").w != 77)
+    assert(find_box(boxes, 4, "box").w != 33)
+end
+
+#[test]
+fn t052_space_x_style_selector_with_not_hidden_attr() is
+    let css_t: string = ".x > :not([hidden]) ~ :not([hidden]) { height: 7px; } .x > p { display: block; }"
+    let boxes: [layout::LayoutBox] = lay("<div class=\"x\"><p>1</p><p hidden>2</p><p>3</p></div>", css_t, 200)
+    ;; węzły: 1 div.x, 2 p, 3 tekst, 4 p[hidden], 5 tekst, 6 p, 7 tekst
+    assert_eq(find_box(boxes, 6, "box").h, 7)
+    assert(find_box(boxes, 2, "box").h != 7)
+end
+
+#[test]
+fn t052_css_vars_override_inherit_and_later_duplicate_wins() is
+    let css_t: string = "* { --y: 5px; } .a { --x: 10px; } .a .b { --x: 20px; } .b { width: var(--x); height: var(--y); } .d { --w: 1px; --w: 44px; width: var(--w); height: 3px; }"
+    let boxes: [layout::LayoutBox] = lay("<div class=\"a\"><div class=\"b\"></div></div><div class=\"d\">x</div>", css_t, 200)
+    let b: layout::LayoutBox = find_box(boxes, 2, "box")
+    assert_eq(b.w, 20)
+    assert_eq(b.h, 5)
+    assert_eq(find_box(boxes, 3, "box").w, 44)
+end
+
+#[test]
+fn t052_container_pass_does_not_leak_viewport_into_media_queries() is
+    ;; @container ustawia viewport kontenera tylko na czas dopasowania — dalsze @media muszą widzieć prawdziwy viewport (800)
+    let css_t: string = ".wrap { container-type: inline-size; width: 300px; } .item { height: 4px; } @container (min-width: 200px) { .item { height: 6px; } } .o { width: 50px; } @media (min-width: 700px) { .o { width: 99px; } }"
+    let boxes: [layout::LayoutBox] = lay_full("<div class=\"wrap\"><div class=\"item\">x</div></div><div class=\"o\">y</div>", css_t, 800)
+    ;; węzły: 1 .wrap, 2 .item, 3 tekst, 4 .o
+    assert_eq(find_box(boxes, 2, "box").h, 6)
+    assert_eq(find_box(boxes, 4, "box").w, 99)
+end
+
+fn lay_full(html: string, css_text: string, vw: int) -> [layout::LayoutBox] is
+    return layout::layout_full(dom::parse(html), css::parse(css_text), vw, 600, -1, css::no_interaction(), []).boxes
 end
