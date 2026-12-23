@@ -1,7 +1,9 @@
+using: 2027
+
 mod templates_data
-use "std -> fs"      from "fs"
-use "std -> env"     from "env"
-use "std -> process" from "process"
+get [std::fs] from [*]
+get [std::env] from [*]
+get [std::process] from [*]
 
 fn version() -> string is
     return "0.5.0"
@@ -23,7 +25,7 @@ fn sh(cmd: string) -> bool is
     let out: string = process::shell("(" + cmd + ") 2>&1 && echo __SILVER_OK__ || echo __SILVER_FAIL__")
     let ok: bool = string_find(out, "__SILVER_OK__") >= 0
     let clean: string = string_replace(string_replace(out, "__SILVER_OK__", ""), "__SILVER_FAIL__", "")
-    if string_trim(clean) != "" is write(string_trim(clean)) end
+    if string_trim(clean) != "" is writeln(string_trim(clean)) end
     return ok
 end
 
@@ -105,10 +107,10 @@ end
 fn build_frontend() -> bool is
     if !has_frontend_build() is return true end
     if !has_tool("npm") is
-        write("błąd: frontend ma package.json, ale nie znaleziono `npm` (zainstaluj Node.js)")
+        writeln("błąd: frontend ma package.json, ale nie znaleziono `npm` (zainstaluj Node.js)")
         return false
     end
-    write("[silver] frontend: npm install + build")
+    writeln("[silver] frontend: npm install + build")
     if !fs::exists("frontend/node_modules") is
         if !sh("cd frontend && npm install --no-audit --no-fund") is return false end
     end
@@ -161,7 +163,7 @@ pub fn cmd_embed(args: [string]) -> int is
         elsif a == "--quiet" || a == "-q" is
             quiet = true
         else is
-            write("użycie: silver embed [--dir frontend] [--out src/assets_gen.h#] [--quiet]")
+            writeln("użycie: silver embed [--dir frontend] [--out src/assets_gen.h#] [--quiet]")
             return 1
         end
     end
@@ -169,7 +171,7 @@ pub fn cmd_embed(args: [string]) -> int is
     if quiet && !fs::exists(out) is return 0 end
     if !fs::exists(dir) is
         if quiet is return 0 end
-        write("błąd: brak katalogu '" + dir + "'")
+        writeln("błąd: brak katalogu '" + dir + "'")
         return 1
     end
     let listing: string = process::shell(find_assets_cmd(dir))
@@ -186,23 +188,23 @@ pub fn cmd_embed(args: [string]) -> int is
         let full: string = dir + "/" + rel
         let b64: string = string_trim(process::shell("base64 < " + q(full) + " | tr -d '\\n'"))
         if b64 == "" && string_len(fs::read(full)) > 0 is
-            write("błąd: base64 nie zadziałało dla " + full + " (brak polecenia base64?)")
+            writeln("błąd: base64 nie zadziałało dla " + full + " (brak polecenia base64?)")
             return 1
         end
         body = body + "    app::register_asset(\"" + dir + "/" + rel + "\", \"" + b64 + "\")\n"
         count += 1
         b64_total += string_len(b64)
     end
-    let header: string = ";; GENEROWANY przez `silver embed` (silver " + version() + ") — nie edytuj ręcznie.\n;; Źródło: " + dir + "/ (" + to_string(count) + " plików). Wołaj assets_gen::install() na początku main().\nuse \"bit -> silver\" from \"silver\"\n\n"
+    let header: string = ";; GENEROWANY przez `silver embed` (silver " + version() + ") — nie edytuj ręcznie.\n;; Źródło: " + dir + "/ (" + to_string(count) + " plików). Wołaj assets_gen::install() na początku main().\nusing: 2027\n\nget [bit::silver]\n\n"
     let text: string = header + "pub fn install() -> int is\n" + body + "    return app::embedded_count()\nend\n"
     mkdirs(parent_dir(out))
     if fs::exists(out) && fs::read(out) == text is
-        if !quiet is write("[silver] embed: bez zmian (" + to_string(count) + " plików, " + to_string(b64_total / 1024) + " KiB base64)") end
+        if !quiet is writeln("[silver] embed: bez zmian (" + to_string(count) + " plików, " + to_string(b64_total / 1024) + " KiB base64)") end
         return 0
     end
     fs::write(out, text)
-    write("[silver] embed: " + to_string(count) + " plików z " + dir + "/ → " + out + " (" + to_string(b64_total / 1024) + " KiB base64)")
-    if b64_total > 64 * 1024 * 1024 is write("uwaga: ponad 64 MiB zasobów — rozważ wczytywanie dużych plików z dysku (.silverignore)") end
+    writeln("[silver] embed: " + to_string(count) + " plików z " + dir + "/ → " + out + " (" + to_string(b64_total / 1024) + " KiB base64)")
+    if b64_total > 64 * 1024 * 1024 is writeln("uwaga: ponad 64 MiB zasobów — rozważ wczytywanie dużych plików z dysku (.silverignore)") end
     return 0
 end
 
@@ -231,10 +233,10 @@ fn verify_static(bin: string) -> bool is
     if !has_tool("ldd") is return true end
     let o: string = process::shell("ldd " + q(bin) + " 2>&1")
     if string_find(o, "not a dynamic") >= 0 || string_find(o, "statically linked") >= 0 is
-        write("[silver] binarka statyczna: " + bin)
+        writeln("[silver] binarka statyczna: " + bin)
         return true
     end
-    write("[silver] UWAGA: " + bin + " jest dynamiczna — zależy od bibliotek systemu (patrz `silver doctor`, native/build-static-deps.sh)")
+    writeln("[silver] UWAGA: " + bin + " jest dynamiczna — zależy od bibliotek systemu (patrz `silver doctor`, native/build-static-deps.sh)")
     return false
 end
 
@@ -278,27 +280,27 @@ pub fn cmd_new(args: [string]) -> int is
         elsif a == "--svelte" is
             tpl = "svelte"
         elsif string_starts_with(a, "-") is
-            write("nieznana opcja: " + a)
+            writeln("nieznana opcja: " + a)
             return 1
         elsif name == "" is
             name = a
         end
     end
     if name == "" is
-        write("użycie: silver new <nazwa> [--template <szablon>] [--ts] [--svelte]")
-        write("szablony: silver list")
+        writeln("użycie: silver new <nazwa> [--template <szablon>] [--ts] [--svelte]")
+        writeln("szablony: silver list")
         return 1
     end
     if !is_safe_name(name) is
-        write("błąd: nazwa projektu może zawierać tylko litery, cyfry, '-' i '_'")
+        writeln("błąd: nazwa projektu może zawierać tylko litery, cyfry, '-' i '_'")
         return 1
     end
     if !contains(templates_data::names(), tpl) is
-        write("błąd: nieznany szablon '" + tpl + "' (silver list)")
+        writeln("błąd: nieznany szablon '" + tpl + "' (silver list)")
         return 1
     end
     if fs::exists(name) is
-        write("błąd: katalog '" + name + "' już istnieje")
+        writeln("błąd: katalog '" + name + "' już istnieje")
         return 1
     end
     fs::mkdir(name)
@@ -308,28 +310,28 @@ pub fn cmd_new(args: [string]) -> int is
     if !fs::exists(name + "/.gitignore") is
         fs::write(name + "/.gitignore", "cache/\nBit.lock.tmp\nnode_modules/\ndist/\n*.o\n*.a\n")
     end
-    write("Utworzono '" + name + "' z szablonu '" + tpl + "' (" + to_string(n1 + n2) + " plików)")
-    write("")
-    write("Dalej:")
-    write("  cd " + name)
-    write("  bit                 # zainstaluje zależności (silver), zbuduje i uruchomi")
+    writeln("Utworzono '" + name + "' z szablonu '" + tpl + "' (" + to_string(n1 + n2) + " plików)")
+    writeln("")
+    writeln("Dalej:")
+    writeln("  cd " + name)
+    writeln("  bit                 # zainstaluje zależności (silver), zbuduje i uruchomi")
     if tpl == "ts_preact" || tpl == "svelte" is
-        write("  bit watch           # w drugim terminalu: przebudowa frontendu przy zapisie")
+        writeln("  bit watch           # w drugim terminalu: przebudowa frontendu przy zapisie")
     end
-    write("  silver doctor       # gdyby czegoś brakowało w systemie")
+    writeln("  silver doctor       # gdyby czegoś brakowało w systemie")
     return 0
 end
 
 fn cmd_list() -> int is
-    write("Szablony Silver 0.5:")
+    writeln("Szablony Silver 0.5:")
     let names: [string] = templates_data::names()
     let mut i: int = 0
     while i < array_len(names) is
-        write("  " + names[i] + "  —  " + templates_data::description(names[i]))
+        writeln("  " + names[i] + "  —  " + templates_data::description(names[i]))
         i += 1
     end
-    write("")
-    write("silver new <nazwa> --template <szablon>   (skróty: --ts, --svelte)")
+    writeln("")
+    writeln("silver new <nazwa> --template <szablon>   (skróty: --ts, --svelte)")
     return 0
 end
 
@@ -338,33 +340,33 @@ end
 ;; silver types --vendor   → kopia silver.d.ts do frontend/src/ (tryb offline, jak w 0.4)
 pub fn cmd_types(args: [string]) -> int is
     if !fs::exists("frontend") is
-        write("błąd: brak katalogu frontend/")
+        writeln("błąd: brak katalogu frontend/")
         return 1
     end
     if contains(args, "--vendor") is
         let nm: string = "frontend/node_modules/" + types_pkg() + "/index.d.ts"
         if !fs::exists(nm) is
-            write("najpierw: silver types (instaluje pakiet), potem --vendor kopiuje z node_modules")
+            writeln("najpierw: silver types (instaluje pakiet), potem --vendor kopiuje z node_modules")
             return 1
         end
         mkdirs("frontend/src")
         fs::write("frontend/src/silver.d.ts", fs::read(nm))
-        write("[silver] skopiowano typy do frontend/src/silver.d.ts")
+        writeln("[silver] skopiowano typy do frontend/src/silver.d.ts")
         return 0
     end
     if !has_tool("npm") is
-        write("błąd: brak npm (zainstaluj Node.js)")
+        writeln("błąd: brak npm (zainstaluj Node.js)")
         return 1
     end
     if !sh("cd frontend && npm install --save-dev " + types_pkg() + " --no-audit --no-fund") is return 1 end
-    write("[silver] zainstalowano " + types_pkg() + " — dodaj w tsconfig.json: \"types\": [\"" + types_pkg() + "\"]")
+    writeln("[silver] zainstalowano " + types_pkg() + " — dodaj w tsconfig.json: \"types\": [\"" + types_pkg() + "\"]")
     return 0
 end
 
 ;; ---------- dev / build / run ----------
 fn require_project() -> bool is
     if !fs::exists("Bit.hk") is
-        write("błąd: brak Bit.hk — uruchom w katalogu projektu Silver (silver new …)")
+        writeln("błąd: brak Bit.hk — uruchom w katalogu projektu Silver (silver new …)")
         return false
     end
     return true
@@ -377,7 +379,7 @@ fn cmd_build() -> int is
     if !sh("bit build") is return 1 end
     let n: string = project_name()
     if n != "" && binary_path(n) != "" is verify_static(binary_path(n)) end
-    write("[silver] gotowe")
+    writeln("[silver] gotowe")
     return 0
 end
 
@@ -395,7 +397,7 @@ fn cmd_dev(args: [string]) -> int is
     let mut pid: int = -1
     if has_frontend_build() is
         if !build_frontend() is return 1 end
-        write("[silver] dev: uruchamiam `npm run watch` w tle")
+        writeln("[silver] dev: uruchamiam `npm run watch` w tle")
         pid = process::spawn("cd frontend && npm run watch")
     end
     let ok: bool = sh(backend_env(args) + "bit run")
@@ -419,21 +421,21 @@ fn cmd_bundle(args: [string]) -> int is
     if !require_project() is return 1 end
     let target: string = if array_len(args) > 0 then args[0] else ""
     if target == "" is
-        write("użycie: silver bundle <appimage | deb | macos | dmg | windows>")
+        writeln("użycie: silver bundle <appimage | deb | macos | dmg | windows>")
         return 1
     end
     let name: string = project_name()
     if name == "" is
-        write("błąd: nie mogę odczytać nazwy pakietu z Bit.hk")
+        writeln("błąd: nie mogę odczytać nazwy pakietu z Bit.hk")
         return 1
     end
     if !build_frontend() is return 1 end
     if !embed_if_enabled() is return 1 end
-    write("[silver] bit build (release)")
+    writeln("[silver] bit build (release)")
     if !sh("bit build") is return 1 end
     let bin: string = binary_path(name)
     if bin == "" is
-        write("błąd: nie znaleziono binarki (oczekiwano cache/build/release/" + name + ")")
+        writeln("błąd: nie znaleziono binarki (oczekiwano cache/build/release/" + name + ")")
         return 1
     end
     verify_static(bin)
@@ -453,7 +455,7 @@ fn cmd_bundle(args: [string]) -> int is
     if target == "windows" is
         return if sh("pwsh packaging/windows/make-installer.ps1 -Name " + name + " -Bin " + bin + " -Version " + ver) then 0 else 1
     end
-    write("nieznany cel: " + target)
+    writeln("nieznany cel: " + target)
     return 1
 end
 
@@ -461,15 +463,15 @@ end
 fn check(label: string, tool: string, hint: string) -> bool is
     let p: string = process::which(tool)
     if p != "" is
-        write("  ok      " + label + "  (" + p + ")")
+        writeln("  ok      " + label + "  (" + p + ")")
         return true
     end
-    write("  BRAK    " + label + "  — " + hint)
+    writeln("  BRAK    " + label + "  — " + hint)
     return false
 end
 
 fn cmd_doctor() -> int is
-    write("silver doctor (v" + version() + ")")
+    writeln("silver doctor (v" + version() + ")")
     let mut bad: int = 0
     if !check("bit", "bit", "menedżer pakietów H# (https://github.com/bit-io/bit)") is bad += 1 end
     if !check("h#", "h#", "kompilator H# (HackerOS)") is bad += 1 end
@@ -482,56 +484,56 @@ fn cmd_doctor() -> int is
         if !check("node", "node", "wymagany przez frontend/package.json") is bad += 1 end
         if !check("npm", "npm", "wymagany przez frontend/package.json") is bad += 1 end
     else is
-        write("  (info)  node/npm potrzebne tylko dla szablonów TypeScript/Svelte" + (if node then " — jest" else ""))
+        writeln("  (info)  node/npm potrzebne tylko dla szablonów TypeScript/Svelte" + (if node then " — jest" else ""))
     end
     ;; 0.5: backend wideo
     let wl: string = env::get_or("WAYLAND_DISPLAY", "")
     let xd: string = env::get_or("DISPLAY", "")
     let want: string = env::get_or("SILVER_BACKEND", "wayland")
     if wl != "" is
-        write("  ok      sesja Wayland (" + wl + ") — aplikacje Silver użyją Waylanda (SILVER_BACKEND=" + want + ")")
+        writeln("  ok      sesja Wayland (" + wl + ") — aplikacje Silver użyją Waylanda (SILVER_BACKEND=" + want + ")")
     elsif xd != "" is
-        write("  info    sesja X11 (" + xd + ") — brak Waylanda, aplikacje użyją X11")
+        writeln("  info    sesja X11 (" + xd + ") — brak Waylanda, aplikacje użyją X11")
     else is
-        write("  uwaga   brak WAYLAND_DISPLAY i DISPLAY — nie wykryto sesji graficznej")
+        writeln("  uwaga   brak WAYLAND_DISPLAY i DISPLAY — nie wykryto sesji graficznej")
     end
     if fs::exists("native/build/wayland.flag") is
         let f: string = string_trim(fs::read("native/build/wayland.flag"))
-        write("  " + (if f == "1" then "ok     " else "uwaga  ") + " statyczny SDL2: " + (if f == "1" then "Wayland + X11 wlinkowane" else "tylko X11 (przebuduj: FORCE=1 sh native/build-static-deps.sh; potrzebne meson, ninja)"))
+        writeln("  " + (if f == "1" then "ok     " else "uwaga  ") + " statyczny SDL2: " + (if f == "1" then "Wayland + X11 wlinkowane" else "tylko X11 (przebuduj: FORCE=1 sh native/build-static-deps.sh; potrzebne meson, ninja)"))
     end
-    if !has_tool("meson") is write("  info    brak meson/ninja — statyczny Wayland nie zbuduje się ze źródeł (apt install meson ninja-build)") end
+    if !has_tool("meson") is writeln("  info    brak meson/ninja — statyczny Wayland nie zbuduje się ze źródeł (apt install meson ninja-build)") end
     let has_dialog: bool = has_tool("zenity") || has_tool("kdialog") || has_tool("osascript")
     if has_dialog is
-        write("  ok      dialogi natywne (zenity/kdialog/osascript)")
+        writeln("  ok      dialogi natywne (zenity/kdialog/osascript)")
     else is
-        write("  uwaga   brak zenity/kdialog — dialogi plików nie zadziałają (Linux)")
+        writeln("  uwaga   brak zenity/kdialog — dialogi plików nie zadziałają (Linux)")
     end
     if fs::exists("Bit.hk") is
-        write("  ok      projekt: " + project_name() + " " + project_version())
+        writeln("  ok      projekt: " + project_name() + " " + project_version())
     end
     if bad == 0 is
-        write("wszystko w porządku")
+        writeln("wszystko w porządku")
         return 0
     end
-    write("brakuje " + to_string(bad) + " narzędzi")
+    writeln("brakuje " + to_string(bad) + " narzędzi")
     return 1
 end
 
 pub fn main() is
     let a: [string] = env::args()
     if array_len(a) < 2 is
-        write("silver " + version() + " — CLI dla projektów Silver")
-        write("użycie:")
-        write("  silver new <nazwa> [--template <szablon>] [--ts] [--svelte]")
-        write("  silver list                szablony")
-        write("  silver dev  [--x11]        frontend --watch + aplikacja z hot reload")
-        write("  silver build               frontend (npm) + embed + bit build")
-        write("  silver run  [--x11]        frontend (npm) + embed + bit run  (domyślnie Wayland, --x11 = X11)")
-        write("  silver embed               wbudowanie frontend/ w binarkę (src/assets_gen.h#)")
-        write("  silver types               pakiet npm z typami window.silver (TypeScript)")
-        write("  silver bundle <cel>        appimage | deb | macos | dmg | windows")
-        write("  silver doctor              diagnostyka środowiska")
-        write("  silver version")
+        writeln("silver " + version() + " — CLI dla projektów Silver")
+        writeln("użycie:")
+        writeln("  silver new <nazwa> [--template <szablon>] [--ts] [--svelte]")
+        writeln("  silver list                szablony")
+        writeln("  silver dev  [--x11]        frontend --watch + aplikacja z hot reload")
+        writeln("  silver build               frontend (npm) + embed + bit build")
+        writeln("  silver run  [--x11]        frontend (npm) + embed + bit run  (domyślnie Wayland, --x11 = X11)")
+        writeln("  silver embed               wbudowanie frontend/ w binarkę (src/assets_gen.h#)")
+        writeln("  silver types               pakiet npm z typami window.silver (TypeScript)")
+        writeln("  silver bundle <cel>        appimage | deb | macos | dmg | windows")
+        writeln("  silver doctor              diagnostyka środowiska")
+        writeln("  silver version")
         return
     end
     let sub: string = a[1]
@@ -560,8 +562,8 @@ pub fn main() is
     elsif sub == "doctor" is
         cmd_doctor()
     elsif sub == "version" || sub == "--version" || sub == "-V" is
-        write("silver " + version())
+        writeln("silver " + version())
     else is
-        write("nieznana komenda: " + sub)
+        writeln("nieznana komenda: " + sub)
     end
 end
