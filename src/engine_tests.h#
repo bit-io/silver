@@ -1,3 +1,5 @@
+using: 2027
+
 mod dom
 mod css
 mod cssval
@@ -21,7 +23,7 @@ mod edit
 mod ipc
 mod ui
 mod window
-use "std -> test" from "test"
+get [std::test] from [*]
 
 
 ;; ---------- dom::parse ----------
@@ -4753,7 +4755,7 @@ fn t04_svg_text_scales_with_viewbox() is
     let boxes: [layout::LayoutBox] = layout::layout(d, css::parse("#a { font-size: 10px; }"), 400, -1)
     let aid: int = dom::find_by_id(d, "a")
     let s: layout::LayoutBox = find_box(boxes, dom::find_by_id(d, "s"), "box")
-    let mut b: layout::LayoutBox = s
+    let mut b: layout::LayoutBox = copy(s)
     let mut i: int = 0
     while i < array_len(boxes) is
         if boxes[i].kind == "text" && boxes[i].node_id == aid is b = boxes[i] end
