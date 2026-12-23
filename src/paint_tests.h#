@@ -1,4 +1,7 @@
+using: 2027
+
 mod ffi_shim
+mod engine
 mod dom
 mod cssval
 mod props_data
@@ -10,8 +13,8 @@ mod layout
 mod gfx
 mod paint
 mod paged
-use "std -> fs" from "fs"
-use "std -> process" from "process"
+get [std::fs] from [*]
+get [std::process] from [*]
 
 ;; Testy end-to-end rysowania: H# (layout + paint) → prawdziwy shim SDL (renderer programowy) → odczyt pikseli.
 ;; Uruchamianie: tools/run_paint_tests.sh (Xvfb + HRUN_SHIM=libsilvershim.so)
