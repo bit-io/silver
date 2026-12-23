@@ -1,10 +1,12 @@
+using: 2027
+
 mod dom
 mod cssval
 mod props
 mod style
 mod gfx
-use "std -> conv" from "conv"
-use "std -> math" from "math"
+get [std::conv] from [*]
+get [std::math] from [*]
 
 ;; ====================================================================
 ;;  Silver 0.4 — SVG w HTML: rozmiar elementu <svg> i serializacja poddrzewa do znacznika SVG
