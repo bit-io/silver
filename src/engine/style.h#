@@ -1,10 +1,12 @@
+using: 2027
+
 mod ffi_shim
 mod css
 mod dom
 mod cssval
 mod gfx
 mod props
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 pub struct Color is
     pub r: int
@@ -494,18 +496,38 @@ pub fn default_style_for(tag: string, inherited: ComputedStyle) -> ComputedStyle
 end
 
 ;; ---------- zmienne CSS ----------
+;; Pozycja wpisu "\u0002nazwa\u0001" w łańcuchu zmiennych albo -1.
+fn vars_find(vars: string, name: string) -> int is
+    if string_len(vars) == 0 is return -1 end
+    ;; natywne string_find (szybkie wyszukiwanie podłańcucha) — klucz to jedna krótka alokacja; ręczny skan bajtów był wolniejszy
+    return string_find(vars, "\u0002" + name + "\u0001")
+end
+
+;; Czy wartość wpisu `idx` (zwrócona przez vars_find dla `name`) jest równa `val` — bez alokacji.
+fn vars_val_eq(vars: string, idx: int, name: string, val: string) -> bool is
+    let n: int = string_len(vars)
+    let vl: int = string_len(val)
+    let start: int = idx + string_len(name) + 2
+    if start + vl > n is return false end
+    let mut k: int = 0
+    while k < vl is
+        if byte_at(vars, start + k) != byte_at(val, k) is return false end
+        k += 1
+    end
+    return start + vl == n || byte_at(vars, start + vl) == 2
+end
+
 fn vars_get(vars: string, name: string) -> string is
-    let key: string = "\u0002" + name + "\u0001"
-    let idx: int = string_find(vars, key)
+    let idx: int = vars_find(vars, name)
     if idx < 0 is return "" end
-    let start: int = idx + string_len(key)
+    let start: int = idx + string_len(name) + 2
     let e: int = dom::find_from(vars, "\u0002", start)
     return string_slice(vars, start, if e < 0 then string_len(vars) else e)
 end
 
 fn vars_set(vars: string, name: string, val: string) -> string is
+    let idx: int = vars_find(vars, name)
     let key: string = "\u0002" + name + "\u0001"
-    let idx: int = string_find(vars, key)
     if idx < 0 is return vars + key + val end
     let start: int = idx + string_len(key)
     let e: int = dom::find_from(vars, "\u0002", start)
@@ -524,9 +546,9 @@ pub fn substitute_vars(val: string, vars: string) -> string is
         let mut e: int = start + 3
         let n: int = string_len(cur)
         while e < n is
-            let c: string = string_at(cur, e)
-            if c == "(" is depth += 1 end
-            if c == ")" is
+            let c: int = byte_at(cur, e)
+            if c == 40 is depth += 1 end
+            if c == 41 is
                 depth -= 1
                 if depth == 0 is break end
             end
@@ -2838,16 +2860,59 @@ pub fn family_key(list: string) -> int is
 end
 
 ;; Zbiera zmienne --x z deklaracji (dziedziczone po potomkach).
-fn collect_vars(inherited_vars: string, decls: [css::CssDecl]) -> string is
-    let mut vars: string = inherited_vars
+;; Poprzednio każda zmienna kopiowała cały rosnący łańcuch 3× (Tailwind: ~50 zmiennych --tw-* na KAŻDYM węźle ⇒ ~150 KB
+;; nigdy niezwalnianej pamięci na węzeł). Teraz: zmienne już odziedziczone z tą samą wartością są pomijane bez alokacji,
+;; nowe zbierane są w kawałki i doklejane jednym złączeniem.
+fn name_hash(s: string) -> int is
+    let mut h: int = 5381
+    let n: int = string_len(s)
     let mut i: int = 0
-    while i < array_len(decls) is
-        if string_starts_with(decls[i].prop, "--") is
-            vars = vars_set(vars, decls[i].prop, decls[i].val)
-        end
+    while i < n is
+        h = (h * 33 + byte_at(s, i)) % 1000000007
         i += 1
     end
-    return vars
+    return h
+end
+
+fn collect_vars(inherited_vars: string, decls: [css::CssDecl]) -> string is
+    let mut vars: string = inherited_vars
+    let mut pieces: [string] = []
+    let mut phash: [int] = []
+    let mut pname: [string] = []
+    let nd: int = array_len(decls)
+    let mut i: int = 0
+    while i < nd is
+        let dc: css::CssDecl = decls[i]
+        i += 1
+        if !string_starts_with(dc.prop, "--") is continue end
+        let at: int = vars_find(vars, dc.prop)
+        if at >= 0 is
+            if vars_val_eq(vars, at, dc.prop, dc.val) is continue end
+            vars = vars_set(vars, dc.prop, dc.val)
+            continue
+        end
+        ;; nowa zmienna: późniejsza deklaracja tej samej nazwy wygrywa
+        let h: int = name_hash(dc.prop)
+        let mut found: int = -1
+        let mut j: int = 0
+        while j < array_len(phash) is
+            if phash[j] == h && pname[j] == dc.prop is
+                found = j
+                break
+            end
+            j += 1
+        end
+        let piece: string = "\u0002" + dc.prop + "\u0001" + dc.val
+        if found >= 0 is
+            pieces[found] = piece
+        else is
+            pieces = array_push(pieces, piece)
+            phash = array_push(phash, h)
+            pname = array_push(pname, dc.prop)
+        end
+    end
+    if array_len(pieces) == 0 is return vars end
+    return vars + iter_join(pieces, "")
 end
 
 pub fn apply_decls(base: ComputedStyle, decls0: [css::CssDecl], em_base: int, ix: css::InteractionState, parent: ComputedStyle) -> ComputedStyle is
