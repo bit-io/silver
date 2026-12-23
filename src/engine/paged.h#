@@ -1,3 +1,5 @@
+using: 2027
+
 mod dom
 mod css
 mod props
@@ -6,7 +8,7 @@ mod cssval
 mod layout
 mod paint
 mod anim
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 ;; 0.4: druk — strony (@page: size, margin, nazwane strony, :first/:left/:right), właściwość `page`, wymuszone podziały
 ;; (break-before/after: page|always|left|right|recto|verso), `break-inside: avoid`, podział tekstu na granicy strony,
