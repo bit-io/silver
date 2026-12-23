@@ -1,5 +1,7 @@
-use "bit -> silver" from "silver"
-use "std -> fs"     from "fs"
+using: 2027
+
+get [bit::silver]
+get [std::fs] from [*]
 
 ;; Stan zadań trzymamy w pliku JSON — JS zapisuje i czyta przez komendy H#.
 fn data_path() -> string is
