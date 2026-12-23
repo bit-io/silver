@@ -1,3 +1,5 @@
+using: 2027
+
 extern static [c, "silverjs"] is
     fn js_init(win_handle: int) -> int              ;; -> uchwyt kontekstu albo -1
     fn js_set_budget(js_handle: int, ms: int) -> bool
