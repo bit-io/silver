@@ -1,6 +1,8 @@
+using: 2027
+
 mod cssval
 mod props
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 ;; 0.4: shape-outside — geometria kształtów (circle, ellipse, inset, polygon, pola odniesienia).
 ;; Kształt jest zamieniany na pasy poziome o wysokości `STEP` px; każdy pas to zwykły prostokątny wpis w liście floatów
