@@ -1,3 +1,5 @@
+using: 2027
+
 pub fn escape(s: string) -> string is
     let mut out: string = string_replace(s, "\\", "\\\\")
     out = string_replace(out, "\"", "\\\"")
