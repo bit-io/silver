@@ -1,4 +1,6 @@
-use "bit -> silver" from "silver"
+using: 2027
+
+get [bit::silver]
 
 ;; Handlery HTML dostają JSON: id, value, checked, name, data-*.
 fn on_name(args: string) -> string is
