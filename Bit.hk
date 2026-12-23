@@ -9,6 +9,10 @@
 [layout]
 -> src => src
 
+[edition]
+-> edition   => 2027
+-> toolchain => 1.0
+
 [build]
 -> link => static
 -> native          => sh native/build.sh
