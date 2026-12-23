@@ -1,4 +1,7 @@
+using: 2027
+
 mod engine
+get [std::recover] from [*]
 
 pub enum Origin is
     Both
@@ -152,8 +155,19 @@ pub fn dispatch_from(router: Router, name: string, args_json: string, caller: st
         end
         i += 1
     end
-    let h: fn(string) -> string = cmd.handler
-    return h(args_json)
+    return guarded(name, cmd.handler, args_json)
+end
+
+;; Granica błędów (edycja 2027): panika w handlerze (indeks poza tablicą, dzielenie przez zero, null, assert)
+;; nie kończy procesu — frontend dostaje błąd `panic` (reject w Promise), a okno działa dalej.
+fn guarded(name: string, h: fn(string) -> string, args_json: string) -> string is
+    let mut out: string = ""
+    let failed: err = recover::run(|| is out = h(args_json) end)
+    if failed != "" is
+        ewrite("[silver] komenda '" + name + "' przerwana: " + failed)
+        return error_json("panic", failed)
+    end
+    return out
 end
 
 pub fn dispatch(router: Router, name: string, args_json: string) -> string is
