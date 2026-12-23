@@ -1,3 +1,5 @@
+using: 2027
+
 extern static [c, "silvershim"] is
     ;; 0.5.2: areny pamięci relayoutu (patrz native/silver_shim.c)
     fn silver_arena_begin(cap: int) -> int
