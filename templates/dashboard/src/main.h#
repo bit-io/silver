@@ -1,5 +1,7 @@
-use "bit -> silver" from "silver"
-use "std -> time"   from "time"
+using: 2027
+
+get [bit::silver]
+get [std::time] from [*]
 
 ;; Zadanie w tle: polecenie powłoki uruchomione asynchronicznie.
 ;; Wynik wraca jako zdarzenie "silver://task" (JS) oraz do komendy `on_task_done`.
