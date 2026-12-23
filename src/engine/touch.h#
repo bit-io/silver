@@ -1,5 +1,7 @@
+using: 2027
+
 mod props
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 ;; 0.4: gesty dotykowe i `touch-action`. Czysta maszyna stanów (bez okna): app.h# podaje zdarzenia palców i wykonuje wynik
 ;; (przewijanie, zdarzenia myszy, powiększenie strony). Bity dozwolonych gestów (przecięcie wartości elementu i jego przodków):
