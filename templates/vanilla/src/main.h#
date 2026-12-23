@@ -1,7 +1,9 @@
-use "bit -> silver" from "silver"
+using: 2027
+
+get [bit::silver]
 
 fn greet(args_json: string) -> string is
-    write("greet() wywołane z frontendu")
+    writeln("greet() wywołane z frontendu")
     return "{{\"message\": \"Cześć z H#!\"}}"
 end
 
