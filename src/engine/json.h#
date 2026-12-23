@@ -1,4 +1,6 @@
-use "std -> conv" from "conv"
+using: 2027
+
+get [std::conv] from [*]
 
 pub enum JsonValue is
     Null
