@@ -1,7 +1,9 @@
+using: 2027
+
 mod css
 mod props
 mod style
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 ;; Kontekst animacji dla jednego układu.
 pub struct AnimCtx is
