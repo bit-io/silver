@@ -1,3 +1,5 @@
+using: 2027
+
 mod ffi_shim
 mod dom
 mod css
@@ -9,8 +11,8 @@ mod svg
 mod typo
 mod shape
 mod anchor
-use "std -> conv" from "conv"
-use "std -> fs" from "fs"
+get [std::conv] from [*]
+get [std::fs] from [*]
 
 pub struct LayoutBox is
     pub node_id: int
@@ -8157,7 +8159,8 @@ fn layout_full_b_pre(d0: dom::Dom, sheet: css::Stylesheet, viewport_w: int, view
         found_c = true
     end
     if !found_c && !css::sheet_has_style_cq(sheet) is return r1 end
-    let mut ix2: css::InteractionState = ix
+    ;; kopia, nie alias: zapis cq_* do wspólnego `ix` przeciekał do kolejnych relayoutów (nieaktualne rozmiary kontenerów wg id węzła)
+    let mut ix2: css::InteractionState = css::copy_interaction(ix)
     ix2.cq_vars = cv
     ix2.cq_w = cw
     ix2.cq_h = ch
