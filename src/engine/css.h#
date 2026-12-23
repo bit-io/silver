@@ -1,7 +1,9 @@
+using: 2027
+
 mod dom
 mod cssval
 mod props
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 pub struct CssDecl is
     pub prop:      string
@@ -1636,18 +1638,34 @@ fn is_self_or_ancestor(d: dom::Dom, target: int, node_id: int) -> bool is
     return false
 end
 
+;; pozycja węzła na liście dzieci rodzica (-1 gdy brak)
+fn child_pos(kids: [int], node_id: int) -> int is
+    let mut i: int = 0
+    let n: int = array_len(kids)
+    while i < n is
+        if kids[i] == node_id is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; Poprzedni żywy element-rodzeństwo od pozycji `from` (włącznie) w tył; jedno przejście, bez ponownego skanu od początku.
+fn prev_live_from(d: dom::Dom, kids: [int], from: int) -> int is
+    let mut i: int = from
+    while i >= 0 is
+        if is_live_element(d, kids[i]) is return kids[i] end
+        i -= 1
+    end
+    return -1
+end
+
 fn prev_element_sibling(d: dom::Dom, node_id: int) -> int is
     let parent: int = d.nodes[node_id].parent
     if parent < 0 is return -1 end
     let kids: [int] = d.nodes[parent].children
-    let mut prev: int = -1
-    let mut i: int = 0
-    while i < array_len(kids) is
-        if kids[i] == node_id is return prev end
-        if is_live_element(d, kids[i]) is prev = kids[i] end
-        i += 1
-    end
-    return -1
+    let pos: int = child_pos(kids, node_id)
+    if pos <= 0 is return -1 end
+    return prev_live_from(d, kids, pos - 1)
 end
 
 fn attr_matches(d: dom::Dom, node_id: int, a: AttrSel) -> bool is
@@ -1964,10 +1982,16 @@ fn path_matches_from(d: dom::Dom, node_id: int, comps: [Compound], combs: [strin
         return path_matches_from(d, prev, comps, combs, idx - 1, ix)
     end
     if comb == "general_sibling" is
-        let mut prev: int = prev_element_sibling(d, node_id)
-        while prev >= 0 is
-            if path_matches_from(d, prev, comps, combs, idx - 1, ix) is return true end
-            prev = prev_element_sibling(d, prev)
+        ;; wcześniej: prev_element_sibling() w każdym kroku skanowało rodzeństwo od początku → O(k²) na węzeł (space-x-* z Tailwinda)
+        let par: int = d.nodes[node_id].parent
+        if par < 0 is return false end
+        let kids: [int] = d.nodes[par].children
+        let mut gi: int = child_pos(kids, node_id) - 1
+        while gi >= 0 is
+            let sib: int = kids[gi]
+            gi -= 1
+            if !is_live_element(d, sib) is continue end
+            if path_matches_from(d, sib, comps, combs, idx - 1, ix) is return true end
         end
         return false
     end
@@ -2061,7 +2085,8 @@ pub fn cq_matches(cqs: string, d: dom::Dom, start: int, ix: InteractionState) ->
         end
         let c: int = cq_find_container(d, start, parts[0], ix)
         if c < 0 is return false end
-        let mut ix2: InteractionState = ix
+        ;; struktury H# są referencjami: bez kopii zapis viewport_w/h nadpisywał współdzielone `ix` i psuł wszystkie dalsze @media/vw
+        let mut ix2: InteractionState = copy_interaction(ix)
         ix2.viewport_w = ix.cq_w[c]
         ix2.viewport_h = if ix.cq_h[c] >= 0 then ix.cq_h[c] else 0
         if !media_matches(parts[1], ix2) is return false end
@@ -2090,7 +2115,8 @@ fn cq_style_ok(name: string, cond: string, d: dom::Dom, start: int, ix: Interact
     if e < 0 is return false end
     let inner: string = string_trim(string_slice(cond, 6, e))
     let mut c: int = -1
-    if name == "" is c = d.nodes[start].parent end
+    ;; `start` to już rodzic stylowanego elementu (patrz matching_decls_ctx) — wcześniej brano jeszcze jego rodzica, czyli dziadka
+    if name == "" is c = start end
     if name != "" is c = cq_find_container(d, start, name, ix) end
     if c <= 0 || c >= array_len(ix.cq_vars) is return false end
     let vars: string = ix.cq_vars[c]
