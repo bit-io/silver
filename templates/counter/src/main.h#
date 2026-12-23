@@ -1,5 +1,7 @@
-use "bit -> silver" from "silver"
-use "std -> sync"    from "sync"
+using: 2027
+
+get [bit::silver]
+get [std::sync] from [*]
 
 ;; Stan żyje w H# (atomowy licznik) — widok tylko go pokazuje.
 fn increment(args_json: string) -> string is
