@@ -1,6 +1,8 @@
+using: 2027
+
 mod cssval
 mod props
-use "std -> conv" from "conv"
+get [std::conv] from [*]
 
 ;; 0.4: CSS Anchor Positioning — część czysta (bez układu): parsowanie anchor(), anchor-size(), position-area
 ;; i odwracanie stron dla position-try-fallbacks. Prostokąt kotwicy to [x, y, w, h] we współrzędnych dokumentu.
